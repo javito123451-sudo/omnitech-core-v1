@@ -47,6 +47,7 @@ const ROUTE_MODULE_MAP: Array<{ pattern: RegExp; module: string }> = [
   { pattern: /^\/time/,              module: "omni_time" },
   { pattern: /^\/fleet/,             module: "omni_fleet" },
   { pattern: /^\/taller/,            module: "omni_taller" },
+  { pattern: /^\/trabajos/,          module: "omni_trabajos" },
   { pattern: /^\/control-center/,    module: "platform" },
   { pattern: /^\/assistant/,         module: "ai_agents" },
 ];

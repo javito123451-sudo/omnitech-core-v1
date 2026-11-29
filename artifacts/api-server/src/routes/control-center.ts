@@ -262,7 +262,7 @@ controlCenterRouter.post("/workspaces/:id/assign-user", async (req, res) => {
     .where(eq(usersTable.email, email.trim().toLowerCase()));
   if (!user) { res.status(404).json({ error: "Usuario no encontrado" }); return; }
 
-  const VALID = ["owner", "admin", "manager", "member", "client", "guest", "read_only", "vendedor", "cliente"];
+  const VALID = ["owner", "admin", "manager", "member", "client", "guest", "read_only", "vendedor", "cliente", "tecnico"];
   if (!VALID.includes(role)) { res.status(400).json({ error: "Rol inválido" }); return; }
 
   // Check if already a member
@@ -308,7 +308,7 @@ controlCenterRouter.post("/workspaces/:id/invite-and-assign", async (req, res) =
     res.status(400).json({ error: "Formato de email inválido" }); return;
   }
 
-  const VALID = ["owner", "admin", "manager", "member", "client", "guest", "read_only", "vendedor", "cliente"];
+  const VALID = ["owner", "admin", "manager", "member", "client", "guest", "read_only", "vendedor", "cliente", "tecnico"];
   if (!VALID.includes(role)) { res.status(400).json({ error: "Rol inválido" }); return; }
 
   try {
@@ -801,7 +801,7 @@ controlCenterRouter.get("/users", async (_req, res) => {
 controlCenterRouter.patch("/users/:clerkId", async (req, res) => {
   const { clerkId } = req.params;
   const { orgId, role } = req.body as { orgId: number; role: string };
-  const VALID_ROLES = ["owner", "admin", "manager", "member", "client", "guest", "read_only", "vendedor", "cliente"];
+  const VALID_ROLES = ["owner", "admin", "manager", "member", "client", "guest", "read_only", "vendedor", "cliente", "tecnico"];
   if (!VALID_ROLES.includes(role)) { res.status(400).json({ error: "Rol inválido" }); return; }
 
   const [user] = await db.select({ id: usersTable.id }).from(usersTable).where(eq(usersTable.clerkId, clerkId));
@@ -861,6 +861,7 @@ export async function getModulesData() {
     { slug: "a_medida",         name: "A Medida",               description: "Panel de solicitudes del formulario público de montaje y mudanzas", alwaysOn: false },
     { slug: "omni_fleet",       name: "Omni Fleet",             description: "Flota, conductores, rutas y estado de entregas", alwaysOn: false },
     { slug: "omni_taller",      name: "Omni Taller",            description: "Órdenes de reparación para talleres: vehículo, fase y seguimiento", alwaysOn: false },
+    { slug: "omni_trabajos",    name: "Omni Trabajos",          description: "Fichas de trabajo para montajes e instalaciones: equipos, checklist, adjuntos y actividad", alwaysOn: false },
   ];
   const configs = await db.select().from(moduleConfigsTable);
   const orgs    = await db.select({ id: organizationsTable.id, name: organizationsTable.name, status: organizationsTable.status }).from(organizationsTable);
@@ -1479,7 +1480,7 @@ controlCenterRouter.post("/onboard-wizard/create", async (req, res) => {
           }).returning();
           userId = u.id;
         }
-        const role = ["owner","admin","member","read_only","vendedor","manager"].includes(member.role) ? member.role : "member";
+        const role = ["owner","admin","member","read_only","vendedor","manager","tecnico"].includes(member.role) ? member.role : "member";
         await db.insert(orgMembersTable).values({
           orgId, userId, role, joinedAt: new Date(), isSuspended: false,
         }).onConflictDoNothing();

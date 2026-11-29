@@ -1,0 +1,149 @@
+/**
+ * Omni Trabajos — fichas de trabajo (órdenes de trabajo tipo tarjeta) para
+ * negocios de servicios a domicilio: montajes, reformas, instalaciones…
+ *
+ * Una ficha (work_order) lleva: equipo asignado, hora y dirección, cliente
+ * del CRM o invitado (mismo patrón que appointments), checklists, adjuntos
+ * (enlaces o archivos) y un registro de actividad que solo escribe el
+ * backend. Los técnicos (rol "tecnico") solo ven las fichas de los equipos
+ * de los que son miembros.
+ *
+ * Los archivos se guardan en base64 en work_order_attachments.file_data
+ * (mismo enfoque que tax_documents): sin bucket externo; el contrato de
+ * descarga (/attachments/:id/file) permite migrar a un bucket más adelante.
+ */
+
+import {
+  pgTable, serial, integer, text, timestamp, boolean, jsonb, index, primaryKey,
+} from "drizzle-orm/pg-core";
+import { organizationsTable, usersTable } from "./organizations";
+import { clientsTable } from "./clients";
+
+export const workTeamsTable = pgTable("work_teams", {
+  id:        serial("id").primaryKey(),
+  orgId:     integer("org_id").notNull().references(() => organizationsTable.id, { onDelete: "cascade" }),
+  name:      text("name").notNull(),
+  color:     text("color").notNull().default("#3b82f6"),
+  createdAt: timestamp("created_at").notNull().defaultNow(),
+}, (t) => [index("idx_work_teams_org").on(t.orgId)]);
+
+export const workTeamMembersTable = pgTable("work_team_members", {
+  teamId: integer("team_id").notNull().references(() => workTeamsTable.id, { onDelete: "cascade" }),
+  userId: integer("user_id").notNull().references(() => usersTable.id, { onDelete: "cascade" }),
+}, (t) => [
+  primaryKey({ columns: [t.teamId, t.userId] }),
+  index("idx_work_team_members_user").on(t.userId),
+]);
+
+export const workOrdersTable = pgTable("work_orders", {
+  id:             serial("id").primaryKey(),
+  orgId:          integer("org_id").notNull().references(() => organizationsTable.id, { onDelete: "cascade" }),
+  title:          text("title").notNull(),
+  // pendiente -> programado -> en_curso -> (bloqueado) -> completado | cancelado
+  status:         text("status").notNull().default("pendiente"),
+  scheduledAt:    timestamp("scheduled_at", { withTimezone: true }),
+  durationMin:    integer("duration_min"),
+  address:        text("address"),
+  clientId:       integer("client_id").references(() => clientsTable.id, { onDelete: "set null" }),
+  guestName:      text("guest_name"),
+  guestPhone:     text("guest_phone"),
+  assignedTeamId: integer("assigned_team_id").references(() => workTeamsTable.id, { onDelete: "set null" }),
+  notes:          text("notes"),
+  createdBy:      integer("created_by").references(() => usersTable.id, { onDelete: "set null" }),
+  completedAt:    timestamp("completed_at", { withTimezone: true }),
+  createdAt:      timestamp("created_at").notNull().defaultNow(),
+  updatedAt:      timestamp("updated_at").notNull().defaultNow(),
+}, (t) => [
+  index("idx_work_orders_org_status").on(t.orgId, t.status),
+  index("idx_work_orders_org_scheduled").on(t.orgId, t.scheduledAt),
+  index("idx_work_orders_team").on(t.assignedTeamId),
+]);
+
+export const workOrderChecklistsTable = pgTable("work_order_checklists", {
+  id:          serial("id").primaryKey(),
+  workOrderId: integer("work_order_id").notNull().references(() => workOrdersTable.id, { onDelete: "cascade" }),
+  title:       text("title").notNull().default("Checklist"),
+  position:    integer("position").notNull().default(0),
+  createdAt:   timestamp("created_at").notNull().defaultNow(),
+}, (t) => [index("idx_work_order_checklists_order").on(t.workOrderId)]);
+
+export const workOrderChecklistItemsTable = pgTable("work_order_checklist_items", {
+  id:          serial("id").primaryKey(),
+  checklistId: integer("checklist_id").notNull().references(() => workOrderChecklistsTable.id, { onDelete: "cascade" }),
+  text:        text("text").notNull(),
+  done:        boolean("done").notNull().default(false),
+  doneBy:      integer("done_by").references(() => usersTable.id, { onDelete: "set null" }),
+  doneAt:      timestamp("done_at", { withTimezone: true }),
+  position:    integer("position").notNull().default(0),
+}, (t) => [index("idx_work_order_items_checklist").on(t.checklistId)]);
+
+export const workOrderAttachmentsTable = pgTable("work_order_attachments", {
+  id:          serial("id").primaryKey(),
+  workOrderId: integer("work_order_id").notNull().references(() => workOrdersTable.id, { onDelete: "cascade" }),
+  kind:        text("kind").notNull(), // link | file
+  title:       text("title").notNull(),
+  url:         text("url"),            // solo kind=link
+  mime:        text("mime"),
+  sizeBytes:   integer("size_bytes"),
+  fileData:    text("file_data"),      // base64, solo kind=file — nunca se devuelve en listados
+  uploadedBy:  integer("uploaded_by").references(() => usersTable.id, { onDelete: "set null" }),
+  createdAt:   timestamp("created_at").notNull().defaultNow(),
+}, (t) => [index("idx_work_order_attachments_order").on(t.workOrderId)]);
+
+export const workOrderActivityTable = pgTable("work_order_activity", {
+  id:          serial("id").primaryKey(),
+  workOrderId: integer("work_order_id").notNull().references(() => workOrdersTable.id, { onDelete: "cascade" }),
+  actorUserId: integer("actor_user_id").references(() => usersTable.id, { onDelete: "set null" }),
+  action:      text("action").notNull(),
+  payload:     jsonb("payload").$type<Record<string, unknown>>().notNull().default({}),
+  createdAt:   timestamp("created_at").notNull().defaultNow(),
+}, (t) => [index("idx_work_order_activity_order").on(t.workOrderId, t.createdAt)]);
+
+export type WorkOrder = typeof workOrdersTable.$inferSelect;
+export type WorkTeam = typeof workTeamsTable.$inferSelect;
+
+export const WORK_ORDER_STATUSES = [
+  "pendiente", "programado", "en_curso", "bloqueado", "completado", "cancelado",
+] as const;
+
+export const WORK_ACTIVITY_ACTIONS = [
+  "created", "updated", "status_changed", "assigned", "rescheduled",
+  "checklist_added", "checklist_removed", "item_added", "item_removed", "item_checked", "item_unchecked",
+  "attachment_added", "attachment_removed", "comment",
+] as const;
+
+/** Plantillas de checklist predefinidas (se aplican al crear la ficha). */
+export const WORK_CHECKLIST_TEMPLATES: Record<string, { label: string; items: string[] }> = {
+  montaje_cocina: {
+    label: "Montaje de cocina",
+    items: [
+      "Verificar medidas con el plano",
+      "Comprobar que están todas las piezas del pedido",
+      "Nivelar y fijar muebles bajos",
+      "Colgar y fijar muebles altos",
+      "Montar encimera y cortes",
+      "Instalar electrodomésticos",
+      "Ajustar puertas y cajones",
+      "Limpieza final y retirada de embalajes",
+    ],
+  },
+  lavadero: {
+    label: "Lavadero",
+    items: [
+      "Refuerzo de pared",
+      "Cambiar a enchufes dobles",
+      "Cambiar llave de agua fría a doble (fregadero y lavadora)",
+      "Corte de rodapié para acoplar el panel al suelo",
+    ],
+  },
+  armario: {
+    label: "Montaje de armario",
+    items: [
+      "Montar estructura",
+      "Anclar a pared",
+      "Montar puertas y ajustar bisagras",
+      "Montar interiores (baldas, barras, cajones)",
+      "Retirada de embalajes",
+    ],
+  },
+};

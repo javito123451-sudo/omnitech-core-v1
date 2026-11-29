@@ -21,7 +21,8 @@ export type WorkspaceRoleValue =
   | "guest"
   | "read_only"
   | "vendedor"
-  | "cliente";
+  | "cliente"
+  | "tecnico";
 
 const roleCache = new Map<string, { role: string; ts: number }>();
 const CACHE_TTL = 5 * 60 * 1000;

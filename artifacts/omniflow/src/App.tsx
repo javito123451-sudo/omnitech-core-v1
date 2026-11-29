@@ -67,6 +67,7 @@ import MissionsPage from "@/pages/missions";
 import TimePage from "@/pages/time";
 import FleetPage from "@/pages/fleet";
 import TallerPage from "@/pages/taller";
+import TrabajosPage from "@/pages/trabajos";
 import OnboardWizardPage from "@/pages/control-center/onboard-wizard";
 import PortalPage from "@/pages/portal";
 import PublicInvoicePage from "@/pages/PublicInvoicePage";
@@ -183,6 +184,7 @@ function HomeRedirect() {
   const { isSignedIn } = useAuth();
   const [, setLocation] = useLocation();
   const { isSuperAdmin, loading, platformRoleLoading } = useSuperAdmin();
+  const { org } = useOrg();
 
   useEffect(() => {
     if (isSignedIn === false) { setLocation("/sign-in"); return; }
@@ -191,9 +193,9 @@ function HomeRedirect() {
     // stale cached platformRole from routing a newly-promoted SUPER_ADMIN to
     // /dashboard before the API responds with their true role.
     if (isSignedIn === true && !loading && !platformRoleLoading) {
-      setLocation(isSuperAdmin ? "/control-center" : "/dashboard");
+      setLocation(isSuperAdmin ? "/control-center" : org?.role === "tecnico" ? "/trabajos" : "/dashboard");
     }
-  }, [isSignedIn, loading, platformRoleLoading, isSuperAdmin, setLocation]);
+  }, [isSignedIn, loading, platformRoleLoading, isSuperAdmin, org?.role, setLocation]);
 
   return (
     <div className="flex items-center justify-center h-screen bg-[#0a0b14]">
@@ -600,6 +602,24 @@ function AppRoutes() {
           <MainLayout>
             <ModuleGuard moduleKey="omni_fleet">
               <FleetPage />
+            </ModuleGuard>
+          </MainLayout>
+        </ProtectedRoute>
+      </Route>
+      <Route path="/trabajos/:id">
+        <ProtectedRoute>
+          <MainLayout>
+            <ModuleGuard moduleKey="omni_trabajos">
+              <TrabajosPage />
+            </ModuleGuard>
+          </MainLayout>
+        </ProtectedRoute>
+      </Route>
+      <Route path="/trabajos">
+        <ProtectedRoute>
+          <MainLayout>
+            <ModuleGuard moduleKey="omni_trabajos">
+              <TrabajosPage />
             </ModuleGuard>
           </MainLayout>
         </ProtectedRoute>
