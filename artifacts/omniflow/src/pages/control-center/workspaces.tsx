@@ -43,6 +43,7 @@ const ROLE_COLORS: Record<string, string> = {
   member:    "bg-blue-500/15 text-blue-400 border-blue-500/20",
   read_only: "bg-slate-500/15 text-slate-400 border-slate-500/20",
   vendedor:  "bg-pink-500/15 text-pink-400 border-pink-500/20",
+  tecnico:   "bg-teal-500/15 text-teal-400 border-teal-500/20",
 };
 
 function StatusBadge({ status }: { status: string }) {
@@ -279,6 +280,7 @@ function AssignUserModal({ ws, onClose }: { ws: Workspace; onClose: () => void }
           <option value="owner">Owner</option>
           <option value="read_only">Solo lectura</option>
           <option value="vendedor">Vendedor</option>
+          <option value="tecnico">Técnico (campo)</option>
         </select>
       </div>
 

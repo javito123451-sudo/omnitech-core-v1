@@ -46,7 +46,7 @@ organizationsRouter.patch("/members/:userId", async (req, res) => {
     if (req.orgRole !== "owner") { res.status(403).json({ error: "Solo el owner puede cambiar roles." }); return; }
     const targetUserId = Number(req.params.userId);
     const { role } = req.body as { role?: string };
-    if (!role || !["admin", "member"].includes(role)) { res.status(400).json({ error: "role debe ser admin o member" }); return; }
+    if (!role || !["admin", "member", "tecnico"].includes(role)) { res.status(400).json({ error: "role debe ser admin, member o tecnico" }); return; }
     if (targetUserId === req.userId) { res.status(400).json({ error: "No puedes cambiar tu propio rol." }); return; }
     const [updated] = await db.update(orgMembersTable).set({ role }).where(and(eq(orgMembersTable.orgId, orgId), eq(orgMembersTable.userId, targetUserId))).returning();
     if (!updated) { res.status(404).json({ error: "Miembro no encontrado" }); return; }
@@ -87,7 +87,7 @@ organizationsRouter.post("/invitations", async (req, res) => {
     if (req.orgRole !== "owner" && req.orgRole !== "admin") { res.status(403).json({ error: "Solo owners y admins pueden invitar miembros." }); return; }
     const { email, role = "member" } = req.body as { email?: string; role?: string };
     if (!email?.trim()) { res.status(400).json({ error: "email es requerido" }); return; }
-    if (!["admin", "member"].includes(role)) { res.status(400).json({ error: "role debe ser admin o member" }); return; }
+    if (!["admin", "member", "tecnico"].includes(role)) { res.status(400).json({ error: "role debe ser admin, member o tecnico" }); return; }
 
     const existing = await db.select({ id: orgInvitationsTable.id, expiresAt: orgInvitationsTable.expiresAt }).from(orgInvitationsTable)
       .where(and(eq(orgInvitationsTable.orgId, orgId), eq(orgInvitationsTable.email, email.trim().toLowerCase()), isNull(orgInvitationsTable.acceptedAt), isNull(orgInvitationsTable.cancelledAt)));

@@ -39,7 +39,7 @@ invitationsRouter.post("/", requireAuth, resolveOrg, resolvePermissions, require
 
     if (!email?.trim()) { res.status(400).json({ error: "Email requerido" }); return; }
 
-    const validRoles = ["admin", "vendedor", "cliente", "usuario_cliente", "member", "owner"];
+    const validRoles = ["admin", "vendedor", "cliente", "usuario_cliente", "member", "owner", "tecnico"];
     if (!validRoles.includes(role)) { res.status(400).json({ error: `Rol inválido: ${role}` }); return; }
 
     // Check plan limits for member count

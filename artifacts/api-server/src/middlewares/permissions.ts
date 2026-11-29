@@ -15,6 +15,7 @@
  *   - read_only:   read only on assigned modules
  *   - vendedor:    crm.read, crm.write (own clients), quotes.*
  *   - cliente:     portal.read only
+ *   - tecnico:     trabajos.read + trabajos.execute (solo fichas de su equipo)
  *
  * Support Mode:
  *   - When req.supportSession is set (SuperAdmin in client workspace),
@@ -95,6 +96,11 @@ export type Permission =
   // Omni Taller (órdenes de reparación — vehículo + fase, sobre CRM genérico)
   | "taller.read"
   | "taller.write"
+  // Omni Trabajos (fichas de trabajo). read = ver; execute = marcar checklist,
+  // subir adjuntos y comentar en fichas de SU equipo; write = gestionar todo.
+  | "trabajos.read"
+  | "trabajos.execute"
+  | "trabajos.write"
   // Fábrica de Agentes IA (leer y simular / editar borradores y probar / publicar y pausar / ejecutar en LIVE)
   | "agents.read"
   | "agents.write"
@@ -142,6 +148,7 @@ const PERMISSIONS_BY_ROLE: Record<string, Permission[]> = {
     "a_medida.read", "a_medida.write",
     "fleet.read", "fleet.write",
     "taller.read", "taller.write", "agents.read", "agents.execute",
+    "trabajos.read", "trabajos.execute", "trabajos.write",
     "analytics.read", "executive.read", "diagnostics.read",
     "settings.read", "settings.write",
     "users.read", "users.write", "users.invite", "users.manage_roles",
@@ -165,6 +172,7 @@ const PERMISSIONS_BY_ROLE: Record<string, Permission[]> = {
     "a_medida.read", "a_medida.write",
     "fleet.read", "fleet.write",
     "taller.read", "taller.write", "agents.read", "agents.execute",
+    "trabajos.read", "trabajos.execute", "trabajos.write",
     "analytics.read", "executive.read", "diagnostics.read",
     "settings.read", "settings.write",
     "users.read", "users.write", "users.invite", "users.manage_roles",
@@ -189,6 +197,7 @@ const PERMISSIONS_BY_ROLE: Record<string, Permission[]> = {
     "a_medida.read", "a_medida.write",
     "fleet.read", "fleet.write",
     "taller.read", "taller.write", "agents.read", "agents.execute",
+    "trabajos.read", "trabajos.execute", "trabajos.write",
     "analytics.read", "executive.read",
     "settings.read",
     "users.read",
@@ -211,6 +220,7 @@ const PERMISSIONS_BY_ROLE: Record<string, Permission[]> = {
     "a_medida.read", "a_medida.write",
     "fleet.read", "fleet.write",
     "taller.read", "taller.write", "agents.read", "agents.execute",
+    "trabajos.read", "trabajos.execute", "trabajos.write",
     "analytics.read",
     "settings.read",
     "users.read",
@@ -250,6 +260,7 @@ const PERMISSIONS_BY_ROLE: Record<string, Permission[]> = {
     "a_medida.read",
     "fleet.read",
     "taller.read",
+    "trabajos.read",
     "agents.read",
     "analytics.read",
     "settings.read",
@@ -258,6 +269,13 @@ const PERMISSIONS_BY_ROLE: Record<string, Permission[]> = {
   ],
   cliente: [
     "portal.read",
+  ],
+  // TECNICO: personal de campo — solo ve las fichas de los equipos a los que
+  // pertenece; puede marcar checklist, subir adjuntos y comentar. El filtrado
+  // por equipo lo aplica routes/trabajos.ts a quien no tenga trabajos.write.
+  tecnico: [
+    "workspace.view",
+    "trabajos.read", "trabajos.execute",
   ],
   // CLIENT: client portal read access only
   client: [

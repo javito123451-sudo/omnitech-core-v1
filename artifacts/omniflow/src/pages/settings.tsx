@@ -20,6 +20,7 @@ const ROLE_META: Record<string, { label: string; icon: React.ElementType; color:
   owner:  { label: "Owner",  icon: Crown,  color: "text-amber-400" },
   admin:  { label: "Admin",  icon: Shield, color: "text-blue-400" },
   member: { label: "Miembro", icon: User,  color: "text-muted-foreground" },
+  tecnico: { label: "Técnico", icon: User, color: "text-teal-400" },
 };
 
 interface Member {
@@ -332,6 +333,7 @@ export default function Settings() {
                     >
                       <option value="member">Miembro</option>
                       <option value="admin">Admin</option>
+                      <option value="tecnico">Técnico (campo)</option>
                     </select>
                     <button
                       type="submit"

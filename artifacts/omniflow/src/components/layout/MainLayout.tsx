@@ -5,7 +5,7 @@ import {
   LogOut, Hexagon, Settings, Brain, FileText, Zap, Cpu, Puzzle,
   MoreHorizontal, X, ChevronRight, Shield, ShieldCheck, Sparkles, Bot, BookOpen,
   Eye, ArrowLeft, Library, LifeBuoy, Receipt, Target, UserCheck, TrendingUp,
-  Ticket, Rocket, LogOut as LogOutIcon, Megaphone, Radio, ScanSearch, Clock, Truck, Route, Wrench,
+  Ticket, Rocket, LogOut as LogOutIcon, Megaphone, Radio, ScanSearch, Clock, Truck, Route, Wrench, HardHat,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { motion, AnimatePresence } from "framer-motion";
@@ -60,6 +60,7 @@ const sidebarGroups: NavGroup[] = [
       { icon: Clock,         label: "OmniTime",      href: "/time",           moduleKey: "omni_time" },
       { icon: Route,         label: "Omni Fleet",    href: "/fleet",          moduleKey: "omni_fleet" },
       { icon: Wrench,        label: "Omni Taller",   href: "/taller",         moduleKey: "omni_taller" },
+      { icon: HardHat,       label: "Trabajos",      href: "/trabajos",       moduleKey: "omni_trabajos" },
       { icon: Bot,           label: "Conversaciones", href: "/telegram-inbox", moduleKey: "ai_agents" },
     ],
   },
@@ -129,6 +130,7 @@ const moreItems: MoreItem[] = [
   { icon: Clock,           label: "OmniTime",        href: "/time",           group: "Trabajo",    moduleKey: "omni_time" },
   { icon: Route,           label: "Omni Fleet",      href: "/fleet",          group: "Trabajo",    moduleKey: "omni_fleet" },
   { icon: Wrench,          label: "Omni Taller",     href: "/taller",         group: "Trabajo",    moduleKey: "omni_taller" },
+  { icon: HardHat,         label: "Trabajos",        href: "/trabajos",       group: "Trabajo",    moduleKey: "omni_trabajos" },
   { icon: Bot,             label: "Conversaciones",  href: "/telegram-inbox", group: "Trabajo",    moduleKey: "ai_agents" },
   { icon: BookOpen,        label: "Base de Conoc.",  href: "/knowledge-base", group: "Sistema",    moduleKey: "ai_agents" },
   { icon: Zap,             label: "Intelligence",    href: "/executive",      group: "Análisis",   moduleKey: "analytics" },
@@ -301,17 +303,21 @@ export default function MainLayout({ children }: { children: ReactNode }) {
   };
 
   // ── Filter nav items by module access ────────────────────────────────────
-  const visiblePrimaryNav = primaryNav.filter(
-    (item) => !item.moduleKey || canAccessModule(item.moduleKey),
-  );
-
   const orgRole = org?.role ?? "member";
+  // El técnico de campo solo usa Omni Trabajos: el resto del menú no le aplica.
+  const isTecnico = orgRole === "tecnico";
+  const tecnicoAllows = (href: string) => !isTecnico || href.startsWith("/trabajos");
+
+  const visiblePrimaryNav = isTecnico
+    ? [{ icon: HardHat, label: "Mis trabajos", href: "/trabajos", moduleKey: "omni_trabajos" } satisfies NavItem]
+    : primaryNav.filter((item) => !item.moduleKey || canAccessModule(item.moduleKey));
 
   const visibleSidebarGroups = sidebarGroups
     .map((group) => ({
       ...group,
       items: group.items.filter((item) => {
         if (item.moduleKey && !canAccessModule(item.moduleKey)) return false;
+        if (!tecnicoAllows(item.href)) return false;
         // Admin-only nav items
         if (group.label === "Admin" && !["owner", "admin"].includes(orgRole)) return false;
         // Vendedor-only nav items
@@ -322,7 +328,7 @@ export default function MainLayout({ children }: { children: ReactNode }) {
     .filter((group) => group.items.length > 0);
 
   const visibleMoreItems = moreItems.filter(
-    (item) => !item.moduleKey || canAccessModule(item.moduleKey),
+    (item) => (!item.moduleKey || canAccessModule(item.moduleKey)) && tecnicoAllows(item.href),
   );
 
   return (

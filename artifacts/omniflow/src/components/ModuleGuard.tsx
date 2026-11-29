@@ -21,6 +21,7 @@ const MODULE_LABELS: Record<string, string> = {
   a_medida:      "A Medida",
   omni_fleet:    "Omni Fleet",
   omni_taller:   "Omni Taller",
+  omni_trabajos: "Omni Trabajos",
 };
 
 function ModuleNotAvailable({ moduleKey }: { moduleKey: string }) {

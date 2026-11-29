@@ -1,0 +1,684 @@
+/**
+ * Omni Trabajos — fichas de trabajo (montajes, reformas, instalaciones).
+ *
+ * Permisos:
+ *   trabajos.read     ver fichas
+ *   trabajos.execute  marcar checklist, añadir ítems, subir adjuntos, comentar
+ *                     y mover el estado operativo (en curso / bloqueado / completado)
+ *   trabajos.write    gestión completa (crear, editar, asignar, borrar, equipos)
+ *
+ * Quien NO tiene trabajos.write (p. ej. rol "tecnico") solo ve y toca las fichas
+ * asignadas a un equipo del que es miembro. El filtro se aplica aquí, en
+ * backend, en TODOS los endpoints — la UI solo refleja lo que esto permite.
+ *
+ * work_order_activity se escribe exclusivamente desde este router, en la misma
+ * transacción que la mutación que registra.
+ */
+import { Router, type Request } from "express";
+import multer from "multer";
+import {
+  db, workOrdersTable, workTeamsTable, workTeamMembersTable, workOrderChecklistsTable,
+  workOrderChecklistItemsTable, workOrderAttachmentsTable, workOrderActivityTable,
+  clientsTable, usersTable, orgMembersTable, WORK_ORDER_STATUSES, WORK_CHECKLIST_TEMPLATES,
+} from "@workspace/db";
+import { and, asc, desc, eq, gte, ilike, inArray, lte, or, sql, type SQL } from "drizzle-orm";
+import { requirePermission, hasPermission } from "../middlewares/permissions";
+import { logAudit } from "../utils/auditLogger";
+
+export const trabajosRouter = Router();
+
+type Tx = Parameters<Parameters<typeof db.transaction>[0]>[0];
+type Status = (typeof WORK_ORDER_STATUSES)[number];
+
+/** Estados que puede fijar alguien con trabajos.execute pero sin trabajos.write. */
+const FIELD_STATUSES: readonly Status[] = ["en_curso", "bloqueado", "completado"];
+
+const ALLOWED_MIME = new Set([
+  "application/pdf", "image/jpeg", "image/png", "image/webp", "image/heic", "image/heif",
+]);
+const MAX_FILE_BYTES = 10 * 1024 * 1024;
+
+const upload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: MAX_FILE_BYTES },
+  fileFilter(_req, file, cb) {
+    if (ALLOWED_MIME.has(file.mimetype)) cb(null, true);
+    else cb(new Error("invalid_file_type"));
+  },
+});
+
+// ── Helpers ──────────────────────────────────────────────────────────────────
+
+const isStatus = (v: unknown): v is Status => typeof v === "string" && (WORK_ORDER_STATUSES as readonly string[]).includes(v);
+const toInt = (v: unknown): number | null => { const n = Number(v); return Number.isInteger(n) && n > 0 ? n : null; };
+const str = (v: unknown, max = 2000): string | null => (typeof v === "string" && v.trim() ? v.trim().slice(0, max) : null);
+const escapeLike = (v: string) => v.replace(/[\\%_]/g, (c) => `\\${c}`);
+const canManage = (req: Request) => hasPermission(req, "trabajos.write");
+
+function parseDate(v: unknown): Date | null | undefined {
+  if (v === null || v === "") return null;
+  if (v === undefined) return undefined;
+  if (typeof v !== "string") return undefined;
+  const d = new Date(v);
+  return Number.isNaN(d.getTime()) ? undefined : d;
+}
+
+function isHttpUrl(v: string): boolean {
+  try { const u = new URL(v); return u.protocol === "https:" || u.protocol === "http:"; } catch { return false; }
+}
+
+/** Equipos del usuario actual dentro de este workspace. */
+async function myTeamIds(req: Request): Promise<number[]> {
+  if (!req.userId) return [];
+  const rows = await db
+    .select({ id: workTeamsTable.id })
+    .from(workTeamMembersTable)
+    .innerJoin(workTeamsTable, eq(workTeamMembersTable.teamId, workTeamsTable.id))
+    .where(and(eq(workTeamMembersTable.userId, req.userId), eq(workTeamsTable.orgId, req.orgId!)));
+  return rows.map((r) => r.id);
+}
+
+/**
+ * Condición de visibilidad de fichas para la petición actual:
+ * gestores ven todo el workspace; el resto, solo las de sus equipos.
+ */
+async function visibilityWhere(req: Request): Promise<SQL | null> {
+  const orgCond = eq(workOrdersTable.orgId, req.orgId!);
+  if (canManage(req)) return orgCond;
+  const teams = await myTeamIds(req);
+  if (teams.length === 0) return null; // no ve nada
+  return and(orgCond, inArray(workOrdersTable.assignedTeamId, teams))!;
+}
+
+async function loadVisibleOrder(req: Request, orderId: number) {
+  const where = await visibilityWhere(req);
+  if (!where) return null;
+  const [row] = await db.select().from(workOrdersTable).where(and(where, eq(workOrdersTable.id, orderId)));
+  return row ?? null;
+}
+
+async function orderIdForChecklist(checklistId: number): Promise<number | null> {
+  const [r] = await db.select({ id: workOrderChecklistsTable.workOrderId }).from(workOrderChecklistsTable).where(eq(workOrderChecklistsTable.id, checklistId));
+  return r?.id ?? null;
+}
+async function orderIdForItem(itemId: number): Promise<number | null> {
+  const [r] = await db
+    .select({ id: workOrderChecklistsTable.workOrderId })
+    .from(workOrderChecklistItemsTable)
+    .innerJoin(workOrderChecklistsTable, eq(workOrderChecklistItemsTable.checklistId, workOrderChecklistsTable.id))
+    .where(eq(workOrderChecklistItemsTable.id, itemId));
+  return r?.id ?? null;
+}
+async function orderIdForAttachment(attachmentId: number): Promise<number | null> {
+  const [r] = await db.select({ id: workOrderAttachmentsTable.workOrderId }).from(workOrderAttachmentsTable).where(eq(workOrderAttachmentsTable.id, attachmentId));
+  return r?.id ?? null;
+}
+
+async function logActivity(tx: Tx, req: Request, workOrderId: number, action: string, payload: Record<string, unknown> = {}) {
+  await tx.insert(workOrderActivityTable).values({ workOrderId, actorUserId: req.userId ?? null, action, payload });
+  await tx.update(workOrdersTable).set({ updatedAt: new Date() }).where(eq(workOrdersTable.id, workOrderId));
+}
+
+async function teamBelongsToOrg(orgId: number, teamId: number): Promise<boolean> {
+  const [t] = await db.select({ id: workTeamsTable.id }).from(workTeamsTable).where(and(eq(workTeamsTable.id, teamId), eq(workTeamsTable.orgId, orgId)));
+  return !!t;
+}
+async function clientBelongsToOrg(orgId: number, clientId: number): Promise<boolean> {
+  const [c] = await db.select({ id: clientsTable.id }).from(clientsTable).where(and(eq(clientsTable.id, clientId), eq(clientsTable.orgId, orgId)));
+  return !!c;
+}
+
+async function openItemsCount(orderId: number): Promise<number> {
+  const [r] = await db
+    .select({ n: sql<number>`count(*)::int` })
+    .from(workOrderChecklistItemsTable)
+    .innerJoin(workOrderChecklistsTable, eq(workOrderChecklistItemsTable.checklistId, workOrderChecklistsTable.id))
+    .where(and(eq(workOrderChecklistsTable.workOrderId, orderId), eq(workOrderChecklistItemsTable.done, false)));
+  return r?.n ?? 0;
+}
+
+// ── Meta ─────────────────────────────────────────────────────────────────────
+
+trabajosRouter.get("/meta", requirePermission("trabajos.read"), async (req, res) => {
+  const teams = canManage(req)
+    ? await db.select({ id: workTeamsTable.id, name: workTeamsTable.name, color: workTeamsTable.color }).from(workTeamsTable).where(eq(workTeamsTable.orgId, req.orgId!)).orderBy(asc(workTeamsTable.name))
+    : await (async () => {
+        const ids = await myTeamIds(req);
+        return ids.length
+          ? db.select({ id: workTeamsTable.id, name: workTeamsTable.name, color: workTeamsTable.color }).from(workTeamsTable).where(inArray(workTeamsTable.id, ids)).orderBy(asc(workTeamsTable.name))
+          : [];
+      })();
+  res.json({
+    statuses: WORK_ORDER_STATUSES,
+    templates: Object.entries(WORK_CHECKLIST_TEMPLATES).map(([key, t]) => ({ key, label: t.label, items: t.items })),
+    teams,
+    canManage: canManage(req),
+    canExecute: hasPermission(req, "trabajos.execute"),
+    userId: req.userId ?? null,
+  });
+});
+
+// ── Equipos ──────────────────────────────────────────────────────────────────
+
+trabajosRouter.get("/teams", requirePermission("trabajos.write"), async (req, res) => {
+  const orgId = req.orgId!;
+  const teams = await db.select().from(workTeamsTable).where(eq(workTeamsTable.orgId, orgId)).orderBy(asc(workTeamsTable.name));
+  const ids = teams.map((t) => t.id);
+  const members = ids.length
+    ? await db
+        .select({ teamId: workTeamMembersTable.teamId, userId: usersTable.id, name: usersTable.name, email: usersTable.email })
+        .from(workTeamMembersTable)
+        .innerJoin(usersTable, eq(workTeamMembersTable.userId, usersTable.id))
+        .where(inArray(workTeamMembersTable.teamId, ids))
+    : [];
+  res.json(teams.map((t) => ({ ...t, members: members.filter((m) => m.teamId === t.id).map(({ teamId: _t, ...m }) => m) })));
+});
+
+/** Personas del workspace asignables a equipos. */
+trabajosRouter.get("/members", requirePermission("trabajos.write"), async (req, res) => {
+  const rows = await db
+    .select({ userId: usersTable.id, name: usersTable.name, email: usersTable.email, role: orgMembersTable.role })
+    .from(orgMembersTable)
+    .innerJoin(usersTable, eq(orgMembersTable.userId, usersTable.id))
+    .where(and(eq(orgMembersTable.orgId, req.orgId!), eq(orgMembersTable.isSuspended, false)))
+    .orderBy(asc(usersTable.name));
+  res.json(rows);
+});
+
+async function validMemberIds(orgId: number, raw: unknown): Promise<number[] | null> {
+  if (raw === undefined) return [];
+  if (!Array.isArray(raw)) return null;
+  const ids = [...new Set(raw.map(toInt).filter((n): n is number => n !== null))];
+  if (ids.length === 0) return [];
+  const rows = await db.select({ userId: orgMembersTable.userId }).from(orgMembersTable)
+    .where(and(eq(orgMembersTable.orgId, orgId), inArray(orgMembersTable.userId, ids)));
+  return rows.length === ids.length ? ids : null;
+}
+
+trabajosRouter.post("/teams", requirePermission("trabajos.write"), async (req, res) => {
+  const orgId = req.orgId!;
+  const name = str(req.body?.name, 80);
+  if (!name) { res.status(400).json({ error: "name_required" }); return; }
+  const color = typeof req.body?.color === "string" && /^#[0-9a-fA-F]{6}$/.test(req.body.color) ? req.body.color : "#3b82f6";
+  const memberIds = await validMemberIds(orgId, req.body?.memberIds);
+  if (!memberIds) { res.status(400).json({ error: "invalid_members" }); return; }
+  const team = await db.transaction(async (tx) => {
+    const [t] = await tx.insert(workTeamsTable).values({ orgId, name, color }).returning();
+    if (memberIds.length) await tx.insert(workTeamMembersTable).values(memberIds.map((userId) => ({ teamId: t!.id, userId })));
+    return t!;
+  });
+  res.status(201).json(team);
+});
+
+trabajosRouter.patch("/teams/:id", requirePermission("trabajos.write"), async (req, res) => {
+  const orgId = req.orgId!;
+  const id = toInt(req.params["id"]);
+  if (!id || !(await teamBelongsToOrg(orgId, id))) { res.status(404).json({ error: "team_not_found" }); return; }
+  const name = req.body?.name !== undefined ? str(req.body.name, 80) : undefined;
+  if (name === null) { res.status(400).json({ error: "name_required" }); return; }
+  const color = typeof req.body?.color === "string" && /^#[0-9a-fA-F]{6}$/.test(req.body.color) ? req.body.color : undefined;
+  const memberIds = req.body?.memberIds !== undefined ? await validMemberIds(orgId, req.body.memberIds) : undefined;
+  if (memberIds === null) { res.status(400).json({ error: "invalid_members" }); return; }
+  await db.transaction(async (tx) => {
+    if (name || color) await tx.update(workTeamsTable).set({ ...(name ? { name } : {}), ...(color ? { color } : {}) }).where(eq(workTeamsTable.id, id));
+    if (memberIds) {
+      await tx.delete(workTeamMembersTable).where(eq(workTeamMembersTable.teamId, id));
+      if (memberIds.length) await tx.insert(workTeamMembersTable).values(memberIds.map((userId) => ({ teamId: id, userId })));
+    }
+  });
+  res.json({ ok: true });
+});
+
+trabajosRouter.delete("/teams/:id", requirePermission("trabajos.write"), async (req, res) => {
+  const orgId = req.orgId!;
+  const id = toInt(req.params["id"]);
+  if (!id || !(await teamBelongsToOrg(orgId, id))) { res.status(404).json({ error: "team_not_found" }); return; }
+  await db.delete(workTeamsTable).where(eq(workTeamsTable.id, id));
+  res.json({ ok: true });
+});
+
+// ── Clientes (buscador para el alta) ─────────────────────────────────────────
+
+trabajosRouter.get("/clients", requirePermission("trabajos.write"), async (req, res) => {
+  const orgId = req.orgId!;
+  const q = typeof req.query["q"] === "string" ? req.query["q"].trim() : "";
+  const like = `%${escapeLike(q)}%`;
+  const where = q
+    ? and(eq(clientsTable.orgId, orgId), or(ilike(clientsTable.name, like), ilike(clientsTable.phone, like), ilike(clientsTable.email, like)))
+    : eq(clientsTable.orgId, orgId);
+  const rows = await db.select({ id: clientsTable.id, name: clientsTable.name, phone: clientsTable.phone, email: clientsTable.email })
+    .from(clientsTable).where(where).orderBy(clientsTable.name).limit(20);
+  res.json(rows);
+});
+
+// ── Fichas: listado ──────────────────────────────────────────────────────────
+
+trabajosRouter.get("/orders", requirePermission("trabajos.read"), async (req, res) => {
+  const base = await visibilityWhere(req);
+  if (!base) { res.json([]); return; }
+
+  const conds: SQL[] = [base];
+  const status = req.query["status"];
+  if (typeof status === "string" && status) {
+    if (!isStatus(status)) { res.status(400).json({ error: "invalid_status" }); return; }
+    conds.push(eq(workOrdersTable.status, status));
+  }
+  const teamId = toInt(req.query["teamId"]);
+  if (teamId) conds.push(eq(workOrdersTable.assignedTeamId, teamId));
+  const from = parseDate(req.query["from"]);
+  const to = parseDate(req.query["to"]);
+  if (from) conds.push(gte(workOrdersTable.scheduledAt, from));
+  if (to) conds.push(lte(workOrdersTable.scheduledAt, to));
+  if (req.query["mine"] === "1") {
+    const mine = await myTeamIds(req);
+    if (!mine.length) { res.json([]); return; }
+    conds.push(inArray(workOrdersTable.assignedTeamId, mine));
+  }
+  const q = typeof req.query["q"] === "string" ? req.query["q"].trim() : "";
+  if (q) {
+    const like = `%${escapeLike(q)}%`;
+    conds.push(or(ilike(workOrdersTable.title, like), ilike(workOrdersTable.address, like), ilike(clientsTable.name, like), ilike(workOrdersTable.guestName, like))!);
+  }
+
+  const rows = await db
+    .select({
+      id: workOrdersTable.id,
+      title: workOrdersTable.title,
+      status: workOrdersTable.status,
+      scheduledAt: workOrdersTable.scheduledAt,
+      durationMin: workOrdersTable.durationMin,
+      address: workOrdersTable.address,
+      clientId: workOrdersTable.clientId,
+      clientName: clientsTable.name,
+      guestName: workOrdersTable.guestName,
+      assignedTeamId: workOrdersTable.assignedTeamId,
+      teamName: workTeamsTable.name,
+      teamColor: workTeamsTable.color,
+      updatedAt: workOrdersTable.updatedAt,
+      itemsTotal: sql<number>`(select count(*)::int from work_order_checklist_items i join work_order_checklists c on c.id = i.checklist_id where c.work_order_id = ${workOrdersTable.id})`,
+      itemsDone: sql<number>`(select count(*)::int from work_order_checklist_items i join work_order_checklists c on c.id = i.checklist_id where c.work_order_id = ${workOrdersTable.id} and i.done)`,
+      attachmentsCount: sql<number>`(select count(*)::int from work_order_attachments a where a.work_order_id = ${workOrdersTable.id})`,
+    })
+    .from(workOrdersTable)
+    .leftJoin(clientsTable, eq(workOrdersTable.clientId, clientsTable.id))
+    .leftJoin(workTeamsTable, eq(workOrdersTable.assignedTeamId, workTeamsTable.id))
+    .where(and(...conds))
+    .orderBy(sql`${workOrdersTable.scheduledAt} asc nulls last`, desc(workOrdersTable.createdAt))
+    .limit(500);
+
+  res.json(rows);
+});
+
+// ── Fichas: detalle ──────────────────────────────────────────────────────────
+
+trabajosRouter.get("/orders/:id", requirePermission("trabajos.read"), async (req, res) => {
+  const id = toInt(req.params["id"]);
+  const order = id ? await loadVisibleOrder(req, id) : null;
+  if (!order) { res.status(404).json({ error: "not_found" }); return; }
+
+  const [client] = order.clientId
+    ? await db.select({ id: clientsTable.id, name: clientsTable.name, phone: clientsTable.phone, email: clientsTable.email }).from(clientsTable).where(eq(clientsTable.id, order.clientId))
+    : [];
+  const [team] = order.assignedTeamId
+    ? await db.select({ id: workTeamsTable.id, name: workTeamsTable.name, color: workTeamsTable.color }).from(workTeamsTable).where(eq(workTeamsTable.id, order.assignedTeamId))
+    : [];
+
+  const checklists = await db.select().from(workOrderChecklistsTable)
+    .where(eq(workOrderChecklistsTable.workOrderId, order.id)).orderBy(asc(workOrderChecklistsTable.position), asc(workOrderChecklistsTable.id));
+  const items = checklists.length
+    ? await db.select().from(workOrderChecklistItemsTable)
+        .where(inArray(workOrderChecklistItemsTable.checklistId, checklists.map((c) => c.id)))
+        .orderBy(asc(workOrderChecklistItemsTable.position), asc(workOrderChecklistItemsTable.id))
+    : [];
+
+  const attachments = await db
+    .select({
+      id: workOrderAttachmentsTable.id, kind: workOrderAttachmentsTable.kind, title: workOrderAttachmentsTable.title,
+      url: workOrderAttachmentsTable.url, mime: workOrderAttachmentsTable.mime, sizeBytes: workOrderAttachmentsTable.sizeBytes,
+      uploadedBy: workOrderAttachmentsTable.uploadedBy, createdAt: workOrderAttachmentsTable.createdAt,
+    })
+    .from(workOrderAttachmentsTable)
+    .where(eq(workOrderAttachmentsTable.workOrderId, order.id))
+    .orderBy(desc(workOrderAttachmentsTable.createdAt));
+
+  const activity = await db
+    .select({
+      id: workOrderActivityTable.id, action: workOrderActivityTable.action, payload: workOrderActivityTable.payload,
+      createdAt: workOrderActivityTable.createdAt, actorName: usersTable.name, actorEmail: usersTable.email,
+    })
+    .from(workOrderActivityTable)
+    .leftJoin(usersTable, eq(workOrderActivityTable.actorUserId, usersTable.id))
+    .where(eq(workOrderActivityTable.workOrderId, order.id))
+    .orderBy(desc(workOrderActivityTable.createdAt))
+    .limit(200);
+
+  res.json({
+    ...order,
+    client: client ?? null,
+    team: team ?? null,
+    checklists: checklists.map((c) => ({ ...c, items: items.filter((i) => i.checklistId === c.id) })),
+    attachments,
+    activity,
+  });
+});
+
+// ── Fichas: alta / edición / borrado ─────────────────────────────────────────
+
+trabajosRouter.post("/orders", requirePermission("trabajos.write"), async (req, res) => {
+  const orgId = req.orgId!;
+  const b = (req.body ?? {}) as Record<string, unknown>;
+  const title = str(b["title"], 200);
+  if (!title) { res.status(400).json({ error: "title_required" }); return; }
+  const status = b["status"] === undefined ? undefined : b["status"];
+  if (status !== undefined && !isStatus(status)) { res.status(400).json({ error: "invalid_status" }); return; }
+  const scheduledAt = parseDate(b["scheduledAt"]);
+  if (b["scheduledAt"] !== undefined && scheduledAt === undefined) { res.status(400).json({ error: "invalid_date" }); return; }
+  const durationMin = b["durationMin"] == null ? null : toInt(b["durationMin"]);
+  const clientId = b["clientId"] == null ? null : toInt(b["clientId"]);
+  if (clientId && !(await clientBelongsToOrg(orgId, clientId))) { res.status(404).json({ error: "client_not_found" }); return; }
+  const teamId = b["assignedTeamId"] == null ? null : toInt(b["assignedTeamId"]);
+  if (teamId && !(await teamBelongsToOrg(orgId, teamId))) { res.status(404).json({ error: "team_not_found" }); return; }
+  const templateKey = typeof b["template"] === "string" ? b["template"] : null;
+  const template = templateKey ? WORK_CHECKLIST_TEMPLATES[templateKey] : undefined;
+  if (templateKey && !template) { res.status(400).json({ error: "invalid_template" }); return; }
+  const extraItems = Array.isArray(b["checklistItems"]) ? (b["checklistItems"] as unknown[]).map((x) => str(x, 300)).filter((x): x is string => !!x) : [];
+
+  const finalStatus: Status = status ?? (scheduledAt ? "programado" : "pendiente");
+
+  const order = await db.transaction(async (tx) => {
+    const [o] = await tx.insert(workOrdersTable).values({
+      orgId, title, status: finalStatus,
+      scheduledAt: scheduledAt ?? null, durationMin,
+      address: str(b["address"], 300),
+      clientId,
+      guestName: clientId ? null : str(b["guestName"], 120),
+      guestPhone: clientId ? null : str(b["guestPhone"], 40),
+      assignedTeamId: teamId,
+      notes: str(b["notes"], 5000),
+      createdBy: req.userId ?? null,
+    }).returning();
+    await tx.insert(workOrderActivityTable).values({ workOrderId: o!.id, actorUserId: req.userId ?? null, action: "created", payload: { title } });
+
+    const items = [...(template?.items ?? []), ...extraItems];
+    if (items.length) {
+      const [cl] = await tx.insert(workOrderChecklistsTable).values({ workOrderId: o!.id, title: template?.label ?? "Checklist" }).returning();
+      await tx.insert(workOrderChecklistItemsTable).values(items.map((text, position) => ({ checklistId: cl!.id, text, position })));
+      await tx.insert(workOrderActivityTable).values({ workOrderId: o!.id, actorUserId: req.userId ?? null, action: "checklist_added", payload: { title: cl!.title } });
+    }
+    return o!;
+  });
+
+  await logAudit({ actorClerkId: req.clerkUserId!, action: "work_order_created", resource: "work_order", resourceId: String(order.id), orgId, details: { title }, req });
+  res.status(201).json(order);
+});
+
+trabajosRouter.patch("/orders/:id", requirePermission("trabajos.execute"), async (req, res) => {
+  const orgId = req.orgId!;
+  const id = toInt(req.params["id"]);
+  const order = id ? await loadVisibleOrder(req, id) : null;
+  if (!order) { res.status(404).json({ error: "not_found" }); return; }
+  const manage = canManage(req);
+  const b = (req.body ?? {}) as Record<string, unknown>;
+
+  // Sin trabajos.write solo se puede cambiar el estado operativo.
+  if (!manage) {
+    const keys = Object.keys(b).filter((k) => k !== "status");
+    if (keys.length) { res.status(403).json({ error: "permission_denied" }); return; }
+  }
+
+  const patch: Partial<typeof workOrdersTable.$inferInsert> = {};
+  const events: Array<[string, Record<string, unknown>]> = [];
+
+  if (b["status"] !== undefined) {
+    if (!isStatus(b["status"])) { res.status(400).json({ error: "invalid_status" }); return; }
+    const next = b["status"];
+    if (!manage && !FIELD_STATUSES.includes(next)) { res.status(403).json({ error: "permission_denied" }); return; }
+    if (next === "completado" && order.status !== "completado") {
+      const open = await openItemsCount(order.id);
+      if (open > 0 && !(manage && b["force"] === true)) { res.status(409).json({ error: "checklist_incomplete", open }); return; }
+    }
+    if (next !== order.status) {
+      patch.status = next;
+      patch.completedAt = next === "completado" ? new Date() : null;
+      events.push(["status_changed", { from: order.status, to: next }]);
+    }
+  }
+
+  if (manage) {
+    if (b["title"] !== undefined) {
+      const t = str(b["title"], 200);
+      if (!t) { res.status(400).json({ error: "title_required" }); return; }
+      if (t !== order.title) { patch.title = t; events.push(["updated", { field: "title", value: t }]); }
+    }
+    if (b["scheduledAt"] !== undefined) {
+      const d = parseDate(b["scheduledAt"]);
+      if (d === undefined) { res.status(400).json({ error: "invalid_date" }); return; }
+      if ((d?.getTime() ?? null) !== (order.scheduledAt?.getTime() ?? null)) {
+        patch.scheduledAt = d;
+        events.push(["rescheduled", { from: order.scheduledAt, to: d }]);
+      }
+    }
+    if (b["durationMin"] !== undefined) patch.durationMin = b["durationMin"] === null ? null : toInt(b["durationMin"]);
+    if (b["address"] !== undefined) { patch.address = str(b["address"], 300); events.push(["updated", { field: "address" }]); }
+    if (b["notes"] !== undefined) { patch.notes = str(b["notes"], 5000); events.push(["updated", { field: "notes" }]); }
+    if (b["clientId"] !== undefined) {
+      const c = b["clientId"] === null ? null : toInt(b["clientId"]);
+      if (c && !(await clientBelongsToOrg(orgId, c))) { res.status(404).json({ error: "client_not_found" }); return; }
+      patch.clientId = c;
+      if (c) { patch.guestName = null; patch.guestPhone = null; }
+    }
+    if (b["guestName"] !== undefined) patch.guestName = str(b["guestName"], 120);
+    if (b["guestPhone"] !== undefined) patch.guestPhone = str(b["guestPhone"], 40);
+    if (b["assignedTeamId"] !== undefined) {
+      const t = b["assignedTeamId"] === null ? null : toInt(b["assignedTeamId"]);
+      if (t && !(await teamBelongsToOrg(orgId, t))) { res.status(404).json({ error: "team_not_found" }); return; }
+      if (t !== order.assignedTeamId) {
+        patch.assignedTeamId = t;
+        const [team] = t ? await db.select({ name: workTeamsTable.name }).from(workTeamsTable).where(eq(workTeamsTable.id, t)) : [];
+        events.push(["assigned", { teamId: t, teamName: team?.name ?? null }]);
+      }
+    }
+  }
+
+  if (Object.keys(patch).length === 0) { res.json(order); return; }
+
+  const updated = await db.transaction(async (tx) => {
+    const [u] = await tx.update(workOrdersTable).set({ ...patch, updatedAt: new Date() }).where(eq(workOrdersTable.id, order.id)).returning();
+    for (const [action, payload] of events) {
+      await tx.insert(workOrderActivityTable).values({ workOrderId: order.id, actorUserId: req.userId ?? null, action, payload });
+    }
+    return u!;
+  });
+  res.json(updated);
+});
+
+trabajosRouter.delete("/orders/:id", requirePermission("trabajos.write"), async (req, res) => {
+  const id = toInt(req.params["id"]);
+  const order = id ? await loadVisibleOrder(req, id) : null;
+  if (!order) { res.status(404).json({ error: "not_found" }); return; }
+  await db.delete(workOrdersTable).where(eq(workOrdersTable.id, order.id));
+  await logAudit({ actorClerkId: req.clerkUserId!, action: "work_order_deleted", resource: "work_order", resourceId: String(order.id), orgId: req.orgId!, details: { title: order.title }, req });
+  res.json({ ok: true });
+});
+
+// ── Checklists ───────────────────────────────────────────────────────────────
+
+trabajosRouter.post("/orders/:id/checklists", requirePermission("trabajos.write"), async (req, res) => {
+  const id = toInt(req.params["id"]);
+  const order = id ? await loadVisibleOrder(req, id) : null;
+  if (!order) { res.status(404).json({ error: "not_found" }); return; }
+  const title = str(req.body?.title, 120) ?? "Checklist";
+  const templateKey = typeof req.body?.template === "string" ? req.body.template : null;
+  const template = templateKey ? WORK_CHECKLIST_TEMPLATES[templateKey] : undefined;
+  if (templateKey && !template) { res.status(400).json({ error: "invalid_template" }); return; }
+  const items = Array.isArray(req.body?.items) ? (req.body.items as unknown[]).map((x) => str(x, 300)).filter((x): x is string => !!x) : [];
+
+  const cl = await db.transaction(async (tx) => {
+    const [{ n }] = await tx.select({ n: sql<number>`count(*)::int` }).from(workOrderChecklistsTable).where(eq(workOrderChecklistsTable.workOrderId, order.id)) as [{ n: number }];
+    const [c] = await tx.insert(workOrderChecklistsTable).values({ workOrderId: order.id, title: template?.label ?? title, position: n }).returning();
+    const all = [...(template?.items ?? []), ...items];
+    if (all.length) await tx.insert(workOrderChecklistItemsTable).values(all.map((text, position) => ({ checklistId: c!.id, text, position })));
+    await logActivity(tx, req, order.id, "checklist_added", { title: c!.title });
+    return c!;
+  });
+  res.status(201).json(cl);
+});
+
+trabajosRouter.delete("/checklists/:id", requirePermission("trabajos.write"), async (req, res) => {
+  const id = toInt(req.params["id"]);
+  const orderId = id ? await orderIdForChecklist(id) : null;
+  const order = orderId ? await loadVisibleOrder(req, orderId) : null;
+  if (!order || !id) { res.status(404).json({ error: "not_found" }); return; }
+  await db.transaction(async (tx) => {
+    const [c] = await tx.delete(workOrderChecklistsTable).where(eq(workOrderChecklistsTable.id, id)).returning();
+    await logActivity(tx, req, order.id, "checklist_removed", { title: c?.title ?? null });
+  });
+  res.json({ ok: true });
+});
+
+trabajosRouter.post("/checklists/:id/items", requirePermission("trabajos.execute"), async (req, res) => {
+  const id = toInt(req.params["id"]);
+  const orderId = id ? await orderIdForChecklist(id) : null;
+  const order = orderId ? await loadVisibleOrder(req, orderId) : null;
+  if (!order || !id) { res.status(404).json({ error: "not_found" }); return; }
+  const text = str(req.body?.text, 300);
+  if (!text) { res.status(400).json({ error: "text_required" }); return; }
+  const item = await db.transaction(async (tx) => {
+    const [{ n }] = await tx.select({ n: sql<number>`count(*)::int` }).from(workOrderChecklistItemsTable).where(eq(workOrderChecklistItemsTable.checklistId, id)) as [{ n: number }];
+    const [i] = await tx.insert(workOrderChecklistItemsTable).values({ checklistId: id, text, position: n }).returning();
+    await logActivity(tx, req, order.id, "item_added", { text });
+    return i!;
+  });
+  res.status(201).json(item);
+});
+
+trabajosRouter.patch("/items/:id", requirePermission("trabajos.execute"), async (req, res) => {
+  const id = toInt(req.params["id"]);
+  const orderId = id ? await orderIdForItem(id) : null;
+  const order = orderId ? await loadVisibleOrder(req, orderId) : null;
+  if (!order || !id) { res.status(404).json({ error: "not_found" }); return; }
+  const b = (req.body ?? {}) as Record<string, unknown>;
+  if (b["text"] !== undefined && !canManage(req)) { res.status(403).json({ error: "permission_denied" }); return; }
+
+  const [current] = await db.select().from(workOrderChecklistItemsTable).where(eq(workOrderChecklistItemsTable.id, id));
+  if (!current) { res.status(404).json({ error: "not_found" }); return; }
+
+  const item = await db.transaction(async (tx) => {
+    const patch: Partial<typeof workOrderChecklistItemsTable.$inferInsert> = {};
+    if (typeof b["done"] === "boolean" && b["done"] !== current.done) {
+      patch.done = b["done"];
+      patch.doneBy = b["done"] ? req.userId ?? null : null;
+      patch.doneAt = b["done"] ? new Date() : null;
+      await logActivity(tx, req, order.id, b["done"] ? "item_checked" : "item_unchecked", { text: current.text });
+    }
+    if (b["text"] !== undefined) {
+      const t = str(b["text"], 300);
+      if (t) patch.text = t;
+    }
+    if (typeof b["position"] === "number" && Number.isInteger(b["position"])) patch.position = b["position"];
+    if (Object.keys(patch).length === 0) return current;
+    const [u] = await tx.update(workOrderChecklistItemsTable).set(patch).where(eq(workOrderChecklistItemsTable.id, id)).returning();
+    return u!;
+  });
+  res.json(item);
+});
+
+trabajosRouter.delete("/items/:id", requirePermission("trabajos.write"), async (req, res) => {
+  const id = toInt(req.params["id"]);
+  const orderId = id ? await orderIdForItem(id) : null;
+  const order = orderId ? await loadVisibleOrder(req, orderId) : null;
+  if (!order || !id) { res.status(404).json({ error: "not_found" }); return; }
+  await db.transaction(async (tx) => {
+    const [i] = await tx.delete(workOrderChecklistItemsTable).where(eq(workOrderChecklistItemsTable.id, id)).returning();
+    await logActivity(tx, req, order.id, "item_removed", { text: i?.text ?? null });
+  });
+  res.json({ ok: true });
+});
+
+// ── Adjuntos ─────────────────────────────────────────────────────────────────
+
+trabajosRouter.post("/orders/:id/attachments/link", requirePermission("trabajos.execute"), async (req, res) => {
+  const id = toInt(req.params["id"]);
+  const order = id ? await loadVisibleOrder(req, id) : null;
+  if (!order) { res.status(404).json({ error: "not_found" }); return; }
+  const url = str(req.body?.url, 2000);
+  if (!url || !isHttpUrl(url)) { res.status(400).json({ error: "invalid_url" }); return; }
+  const title = str(req.body?.title, 200) ?? new URL(url).hostname;
+  const att = await db.transaction(async (tx) => {
+    const [a] = await tx.insert(workOrderAttachmentsTable).values({ workOrderId: order.id, kind: "link", title, url, uploadedBy: req.userId ?? null }).returning({
+      id: workOrderAttachmentsTable.id, kind: workOrderAttachmentsTable.kind, title: workOrderAttachmentsTable.title, url: workOrderAttachmentsTable.url, createdAt: workOrderAttachmentsTable.createdAt,
+    });
+    await logActivity(tx, req, order.id, "attachment_added", { kind: "link", title });
+    return a!;
+  });
+  res.status(201).json(att);
+});
+
+trabajosRouter.post("/orders/:id/attachments/file", requirePermission("trabajos.execute"), (req, res, next) => {
+  upload.single("file")(req, res, (err: unknown) => {
+    if (!err) { next(); return; }
+    const code = err instanceof multer.MulterError && err.code === "LIMIT_FILE_SIZE" ? "file_too_large" : "invalid_file_type";
+    res.status(400).json({ error: code });
+  });
+}, async (req, res) => {
+  const id = toInt(req.params["id"]);
+  const order = id ? await loadVisibleOrder(req, id) : null;
+  if (!order) { res.status(404).json({ error: "not_found" }); return; }
+  const file = req.file;
+  if (!file) { res.status(400).json({ error: "file_required" }); return; }
+  const title = str(req.body?.title, 200) ?? file.originalname.slice(0, 200);
+  const att = await db.transaction(async (tx) => {
+    const [a] = await tx.insert(workOrderAttachmentsTable).values({
+      workOrderId: order.id, kind: "file", title, mime: file.mimetype, sizeBytes: file.size,
+      fileData: file.buffer.toString("base64"), uploadedBy: req.userId ?? null,
+    }).returning({
+      id: workOrderAttachmentsTable.id, kind: workOrderAttachmentsTable.kind, title: workOrderAttachmentsTable.title,
+      mime: workOrderAttachmentsTable.mime, sizeBytes: workOrderAttachmentsTable.sizeBytes, createdAt: workOrderAttachmentsTable.createdAt,
+    });
+    await logActivity(tx, req, order.id, "attachment_added", { kind: "file", title });
+    return a!;
+  });
+  res.status(201).json(att);
+});
+
+trabajosRouter.get("/attachments/:id/file", requirePermission("trabajos.read"), async (req, res) => {
+  const id = toInt(req.params["id"]);
+  const orderId = id ? await orderIdForAttachment(id) : null;
+  const order = orderId ? await loadVisibleOrder(req, orderId) : null;
+  if (!order || !id) { res.status(404).json({ error: "not_found" }); return; }
+  const [a] = await db.select({ title: workOrderAttachmentsTable.title, mime: workOrderAttachmentsTable.mime, fileData: workOrderAttachmentsTable.fileData })
+    .from(workOrderAttachmentsTable).where(eq(workOrderAttachmentsTable.id, id));
+  if (!a?.fileData) { res.status(404).json({ error: "not_found" }); return; }
+  res.setHeader("Content-Type", a.mime ?? "application/octet-stream");
+  res.setHeader("Content-Disposition", `inline; filename="${encodeURIComponent(a.title)}"`);
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.end(Buffer.from(a.fileData, "base64"));
+});
+
+trabajosRouter.delete("/attachments/:id", requirePermission("trabajos.execute"), async (req, res) => {
+  const id = toInt(req.params["id"]);
+  const orderId = id ? await orderIdForAttachment(id) : null;
+  const order = orderId ? await loadVisibleOrder(req, orderId) : null;
+  if (!order || !id) { res.status(404).json({ error: "not_found" }); return; }
+  const [a] = await db.select({ uploadedBy: workOrderAttachmentsTable.uploadedBy, title: workOrderAttachmentsTable.title })
+    .from(workOrderAttachmentsTable).where(eq(workOrderAttachmentsTable.id, id));
+  // Un técnico solo puede quitar lo que subió él.
+  if (!canManage(req) && a?.uploadedBy !== req.userId) { res.status(403).json({ error: "permission_denied" }); return; }
+  await db.transaction(async (tx) => {
+    await tx.delete(workOrderAttachmentsTable).where(eq(workOrderAttachmentsTable.id, id));
+    await logActivity(tx, req, order.id, "attachment_removed", { title: a?.title ?? null });
+  });
+  res.json({ ok: true });
+});
+
+// ── Comentarios ──────────────────────────────────────────────────────────────
+
+trabajosRouter.post("/orders/:id/comments", requirePermission("trabajos.execute"), async (req, res) => {
+  const id = toInt(req.params["id"]);
+  const order = id ? await loadVisibleOrder(req, id) : null;
+  if (!order) { res.status(404).json({ error: "not_found" }); return; }
+  const text = str(req.body?.text, 2000);
+  if (!text) { res.status(400).json({ error: "text_required" }); return; }
+  await db.transaction(async (tx) => { await logActivity(tx, req, order.id, "comment", { text }); });
+  res.status(201).json({ ok: true });
+});

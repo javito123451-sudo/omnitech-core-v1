@@ -49,6 +49,7 @@ const ROLE_COLORS: Record<string, string> = {
   guest:     "bg-slate-600/20 text-slate-500",
   read_only: "bg-slate-600/20 text-slate-400",
   vendedor:  "bg-orange-500/20 text-orange-400",
+  tecnico:   "bg-teal-500/20 text-teal-400",
   cliente:   "bg-emerald-500/20 text-emerald-400",
 };
 
