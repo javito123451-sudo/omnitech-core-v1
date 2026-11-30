@@ -124,6 +124,10 @@ async function getInterviewSlots(
 
 // ── Aviso a Paco por Telegram ────────────────────────────────────────────────
 async function resolveAdminTelegramToken(orgId: number): Promise<string | null> {
+  // 1) Bot dedicado a los avisos de reclutamiento (p. ej. "Avisos Montaje").
+  const dedicated = process.env["RECRUITMENT_ADMIN_TELEGRAM_BOT_TOKEN"];
+  if (dedicated) return dedicated;
+  // 2) Bot de Telegram conectado al workspace. 3) TELEGRAM_BOT_TOKEN global.
   try {
     const [conn] = await db.select()
       .from(orgIntegrationsTable)
