@@ -26,6 +26,9 @@ export const appointmentsTable = pgTable("appointments", {
   status: text("status").notNull().default("pending"),
   type: text("type"),
   reminder: boolean("reminder").notNull().default(false),
+  // Recordatorio automático por WhatsApp (entrevistas del modo reclutamiento).
+  // Se marca de forma atómica al enviarlo para que nunca salga dos veces.
+  reminderSentAt: timestamp("reminder_sent_at"),
   tags: text("tags"),
   location: text("location"),
   createdAt: timestamp("created_at").defaultNow().notNull(),

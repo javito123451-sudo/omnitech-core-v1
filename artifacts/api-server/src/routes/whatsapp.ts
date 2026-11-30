@@ -43,7 +43,7 @@ import { processOutreachEvent } from "../outreach/webhooks/eventProcessor";
 import { correlateInboundContact } from "../outreach/webhooks/inboundCorrelation";
 // Modo reclutamiento (candidatos a ayudante de montador) — convive con el
 // modo comercial en el mismo número. Ver recruitment/recruitmentMode.ts.
-import { resolveConversationMode, buildRecruitmentSystemPrompt, type AvaMode } from "../recruitment/recruitmentMode";
+import { resolveConversationMode, buildRecruitmentSystemPrompt, guardRecruitmentToolCall, alreadyProcessedInbound, type AvaMode } from "../recruitment/recruitmentMode";
 
 export const whatsappRouter = Router();
 export const whatsappWebhookRouter = Router();
@@ -377,6 +377,15 @@ REGLA DE ALCANCE DE HERRAMIENTAS: En este canal SOLO tienes create_appointment, 
           continue;
         }
 
+        // Reclutamiento: no permitir una segunda entrevista para el mismo candidato.
+        if (isRecruitment) {
+          const guarded = await guardRecruitmentToolCall(tName, orgId, fromPhone);
+          if (guarded) {
+            toolResponseMessages.push({ role: "tool", tool_call_id: tc.id, content: guarded });
+            continue;
+          }
+        }
+
         // ══ Ava V2: Route each tool call through the Skill Engine ══
         const skillResult = await executeSkill(
           tName,
@@ -519,6 +528,13 @@ async function processIncomingMessage(payload: {
 }): Promise<void> {
   const { fromPhone, text, contactName, phoneNumberId, isAudio } = payload;
   const normalizedIncoming = normalizePhone(fromPhone);
+
+  // Meta reenvía el mismo mensaje si tardamos en contestar (p. ej. al
+  // despertar Render) y se contestaba dos veces. Se ignora el repetido.
+  if (alreadyProcessedInbound(payload.waMessageId ? `wa:${payload.waMessageId}` : null)) {
+    console.log(`[WA] Mensaje duplicado ignorado (wamid=${payload.waMessageId})`);
+    return;
+  }
 
   console.log(`[WA] ──────────────────────────────────────────────`);
   console.log(`[WA] PASO 1 — Webhook recibido`);

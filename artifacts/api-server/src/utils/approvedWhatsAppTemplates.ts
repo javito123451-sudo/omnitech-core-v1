@@ -1,7 +1,15 @@
 import { getWhatsAppCreds } from "./integrationCreds";
 import { logger } from "../lib/logger";
 
-export type ApprovedWhatsAppTemplateKind = "lead_welcome" | "appointment_confirmation";
+export type ApprovedWhatsAppTemplateKind = "lead_welcome" | "appointment_confirmation" | "interview_reminder";
+
+const TEMPLATE_ENV: Record<ApprovedWhatsAppTemplateKind, string> = {
+  lead_welcome:             "WHATSAPP_TEMPLATE_LEAD_WELCOME",
+  appointment_confirmation: "WHATSAPP_TEMPLATE_APPOINTMENT_CONFIRMATION",
+  // Recordatorio de entrevista (modo reclutamiento) cuando ya pasó la
+  // ventana de 24 h de WhatsApp. Parámetros: {{1}} nombre, {{2}} fecha y hora.
+  interview_reminder:       "WHATSAPP_TEMPLATE_INTERVIEW_REMINDER",
+};
 
 /** Send only pre-approved Meta templates: public lead capture is an outbound
  * business-initiated conversation and must not use a free-form text message. */
@@ -12,9 +20,7 @@ export async function sendApprovedWhatsAppTemplate(
   parameters: string[],
 ): Promise<boolean> {
   const creds = await getWhatsAppCreds(orgId);
-  const templateName = kind === "lead_welcome"
-    ? process.env.WHATSAPP_TEMPLATE_LEAD_WELCOME
-    : process.env.WHATSAPP_TEMPLATE_APPOINTMENT_CONFIRMATION;
+  const templateName = process.env[TEMPLATE_ENV[kind]];
   if (!creds || !templateName) {
     logger.warn({ orgId, kind, hasCredentials: !!creds, hasTemplate: !!templateName }, "[WhatsAppAutomation] not configured; message skipped");
     return false;

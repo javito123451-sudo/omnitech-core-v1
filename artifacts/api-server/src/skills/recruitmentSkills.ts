@@ -15,7 +15,7 @@ import { and, asc, eq, gte, inArray, lt, sql } from "drizzle-orm";
 import type { SkillContext, SkillDefinition } from "./types";
 import { madridLocalToUTC, apptDateDisplay, apptTimeDisplay } from "../utils/timezone";
 import { decryptCredentials } from "../utils/integrationCreds";
-import { getConversationState, mergeConversationData, type AvaChannel } from "../recruitment/recruitmentMode";
+import { getConversationState, mergeConversationData, findActiveInterview, type AvaChannel } from "../recruitment/recruitmentMode";
 
 // ── Configuración de entrevistas ────────────────────────────────────────────
 const DEFAULT_INTERVIEW_HOURS = ["10:00", "11:00", "12:00", "17:00", "18:00"];
@@ -249,6 +249,17 @@ async function registerCandidate(
     if (appt && (!identity || appt.guestPhone === identity)) {
       appointmentId = appt.id;
       appointmentLabel = `${apptDateDisplay(appt.startTime)} a las ${apptTimeDisplay(appt.startTime)} (cita #${appt.id})`;
+    }
+  }
+
+  // Si el modelo no pasa appointment_id pero el candidato ya tiene su
+  // entrevista, la usamos: así el resumen sale completo y el aviso no se
+  // duplica (en la prueba real del 30/11 se avisaba dos veces).
+  if (status === "entrevista_agendada" && appointmentId === null && identity) {
+    const active = await findActiveInterview(orgId, identity);
+    if (active) {
+      appointmentId = active.id;
+      appointmentLabel = `${apptDateDisplay(active.startTime)} a las ${apptTimeDisplay(active.startTime)} (cita #${active.id})`;
     }
   }
 

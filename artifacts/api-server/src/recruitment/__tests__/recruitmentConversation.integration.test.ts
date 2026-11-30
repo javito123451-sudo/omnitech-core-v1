@@ -99,6 +99,13 @@ function scriptedReply(messages: Msg[]) {
   if (text === c.license.toLowerCase()) return say("¿Qué disponibilidad tienes? Es jornada completa de lunes a viernes.");
   if (text.includes("sueldo")) return say("Eso lo vemos en la entrevista con Paco");
   if (text === c.avail.toLowerCase()) return call("get_interview_slots", {});
+  if (text === "ok") {
+    const slot = OFFERED[channel]![0]!;
+    return call("create_appointment", {
+      guest_name: c.name, title: "Entrevista ayudante montador", type: "interview",
+      duration_minutes: 30, date: slot.date, start_time: slot.start_time, description: "repetida",
+    });
+  }
   if (text.includes("primero")) {
     const slot = OFFERED[channel]![0]!;
     return call("create_appointment", {
@@ -187,6 +194,7 @@ describe.skipIf(!hasRealDb)("AVA modo reclutamiento — conversaciones completas
       "¿Y cuánto es el sueldo?",
       c.avail,
       "Vale, me va bien el primero",
+      "Ok", // en producción esto creó una segunda cita
     ];
     llm.calls.length = 0;
     for (const [i, msg] of script.entries()) await wa(msg, i);
@@ -310,5 +318,46 @@ describe.skipIf(!hasRealDb)("AVA modo reclutamiento — conversaciones completas
       orgId, { channel: "whatsapp", guestIdentity: waPhone });
     expect(JSON.parse(res.result).alreadyNotified).toBe(true);
     expect(tgToAdmin().length).toBe(before);
+  });
+
+  it("un mensaje reenviado por Meta (mismo wamid) solo se contesta una vez", async () => {
+    const before = waSendMock.mock.calls.length;
+    const payload = { fromPhone: waPhone, text: "¿Hay parking?", waMessageId: `wamid.${tag}.dup`, contactName: "Juan", phoneNumberId };
+    await Promise.all([processIncomingWhatsAppMessageForTests(payload), processIncomingWhatsAppMessageForTests(payload)]);
+    expect(waSendMock.mock.calls.length - before).toBe(1);
+  });
+
+  it("recordatorio: la tarde anterior se manda una sola vez y queda en el historial", async () => {
+    const { runInterviewReminderTick } = await import("../interviewReminders");
+    const [appt] = await db.select().from(appointmentsTable)
+      .where(and(eq(appointmentsTable.orgId, orgId), eq(appointmentsTable.guestPhone, waPhone)));
+    // Agendada hace días; "ahora" = día anterior a las 19:00 Madrid.
+    await db.update(appointmentsTable).set({ createdAt: new Date(appt!.startTime.getTime() - 4 * 24 * 3600_000) })
+      .where(eq(appointmentsTable.id, appt!.id));
+    const madridDate = new Intl.DateTimeFormat("en-CA", { timeZone: "Europe/Madrid" }).format(appt!.startTime);
+    const [y, m, d] = madridDate.split("-").map(Number);
+    const dayBefore = new Date(Date.UTC(y!, m! - 1, d! - 1)).toISOString().slice(0, 10);
+    const { madridLocalToUTC } = await import("../../utils/timezone");
+    const now = madridLocalToUTC(dayBefore, "19:00");
+
+    const before = waSendMock.mock.calls.length;
+    const r1 = await runInterviewReminderTick(now);
+    expect(r1.sent).toBe(1);
+    const sent = waOutbound().slice(before);
+    expect(sent).toHaveLength(1);
+    expect(sent[0]).toContain("Te recordamos tu entrevista");
+    expect(sent[0]).toContain("¡Hola, Juan!");
+    expect(sent[0]).not.toMatch(FORBIDDEN);
+
+    // Segundo tick (o el cron externo a la vez): no repite.
+    const r2 = await runInterviewReminderTick(now);
+    expect(r2.sent).toBe(0);
+    expect(waSendMock.mock.calls.length - before).toBe(1);
+
+    const [after] = await db.select().from(appointmentsTable).where(eq(appointmentsTable.id, appt!.id));
+    expect(after!.reminderSentAt).not.toBeNull();
+    const history = await db.select().from(messagesTable)
+      .where(and(eq(messagesTable.orgId, orgId), eq(messagesTable.externalId, waPhone), eq(messagesTable.direction, "outbound")));
+    expect(history.some((h) => h.content.includes("Te recordamos tu entrevista"))).toBe(true);
   });
 });

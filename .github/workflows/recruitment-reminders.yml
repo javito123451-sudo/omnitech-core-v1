@@ -1,0 +1,35 @@
+name: Recordatorios de entrevista (reclutamiento)
+
+# Render free duerme el backend cuando no hay tráfico y el tick residente
+# (startInterviewReminderScheduler) no corre mientras duerme. Este workflow
+# despierta el servicio por la tarde y dispara el envío de recordatorios de
+# las entrevistas del día siguiente. Si coincide con el tick residente no
+# pasa nada: cada cita se reclama de forma atómica y el recordatorio sale
+# una sola vez.
+#
+# Requiere en Settings → Secrets and variables → Actions:
+#   API_BASE_URL → https://omnitech-core-api.onrender.com
+#   CRON_SECRET  → el mismo valor que CRON_SECRET en Render
+
+on:
+  schedule:
+    - cron: "35 17 * * *"   # 18:35 Madrid (invierno) / 19:35 (verano)
+    - cron: "35 19 * * *"   # 20:35 Madrid (invierno) / 21:35 (verano)
+    - cron: "15 7 * * *"    # 08:15 Madrid — entrevistas de hoy no recordadas ayer
+  workflow_dispatch: {}
+
+jobs:
+  recruitment-reminders:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Disparar recordatorios
+        run: |
+          # Primera llamada puede tardar mientras Render despierta.
+          http_code=$(curl -s -o /tmp/response.txt -w "%{http_code}" -X POST \
+            "${{ secrets.API_BASE_URL }}/api/internal/cron/recruitment-reminders" \
+            -H "x-cron-secret: ${{ secrets.CRON_SECRET }}" \
+            --retry 3 --retry-delay 20 --retry-all-errors \
+            --max-time 120)
+          echo "HTTP $http_code"
+          cat /tmp/response.txt
+          if [ "$http_code" -ge 400 ]; then exit 1; fi
