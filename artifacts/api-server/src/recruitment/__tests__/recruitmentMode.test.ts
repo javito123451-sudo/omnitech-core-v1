@@ -1,0 +1,129 @@
+// Modo reclutamiento — lógica pura (sin BD): detección de intención, salida
+// al modo comercial, cálculo de huecos de entrevista y resumen para Paco.
+import { describe, it, expect } from "vitest";
+import {
+  detectRecruitmentIntent,
+  detectCommercialExit,
+  decideMode,
+  buildRecruitmentSystemPrompt,
+} from "../recruitmentMode";
+import { computeInterviewSlots, formatCandidateSummary } from "../../skills/recruitmentSkills";
+
+describe("detectRecruitmentIntent", () => {
+  it.each([
+    "Hola, vengo por el anuncio de Milanuncios",
+    "Buenas, ¿sigue disponible el puesto?",
+    "Me interesa el trabajo de montador de cocinas",
+    "Soy carpintero y busco trabajo",
+    "¿Seguís buscando gente para montar cocinas?",
+    "Hola, vi el anuncio de trabajo",
+    "Quería información sobre la oferta de empleo",
+    "Hola, soy AYUDANTE con experiencia",
+    "Te escribo por lo de la carpinteria",
+  ])("detecta candidato: %s", (msg) => {
+    expect(detectRecruitmentIntent(msg)).toBe(true);
+  });
+
+  it.each([
+    "Hola, vi vuestro anuncio en Facebook",
+    "Quiero información de AVA para mi clínica",
+    "¿Cuánto cuesta el plan Professional?",
+    "Tengo una entrevista con un cliente mañana, ¿podéis agendar una demo?",
+    "Me gustaría reservar una cita",
+    "hola",
+  ])("NO lo confunde con un candidato: %s", (msg) => {
+    expect(detectRecruitmentIntent(msg)).toBe(false);
+  });
+});
+
+describe("decideMode", () => {
+  it("entra en reclutamiento con intención clara", () => {
+    expect(decideMode(null, "Vengo por el anuncio de ayudante de montador")).toBe("recruitment");
+  });
+
+  it.each([
+    "Juan",
+    "Vivo en Vallecas",
+    "vale, perfecto",
+    "Sí, tengo carnet",
+    "La app de Milanuncios no me deja mandar fotos",
+    "¿Cuánto se cobra?",
+  ])("se mantiene en reclutamiento aunque no repita palabras clave: %s", (msg) => {
+    expect(decideMode("recruitment", msg)).toBe("recruitment");
+  });
+
+  it.each([
+    "Por cierto, ¿cuánto cuesta vuestro software para mi negocio?",
+    "¿Esto de OmniTech qué es?",
+    "Quiero un chatbot así para mi empresa",
+  ])("sale a comercial si pregunta claramente por el software: %s", (msg) => {
+    expect(detectCommercialExit(msg)).toBe(true);
+    expect(decideMode("recruitment", msg)).toBe("commercial");
+  });
+
+  it("no entra en reclutamiento si a la vez pregunta por el software", () => {
+    expect(decideMode(null, "Quiero un ayudante virtual para mi clínica")).toBe("commercial");
+  });
+
+  it("sin palabras clave sigue en comercial", () => {
+    expect(decideMode(null, "Quiero agendar una demo")).toBe("commercial");
+    expect(decideMode("commercial", "Juan")).toBe("commercial");
+  });
+});
+
+describe("buildRecruitmentSystemPrompt", () => {
+  const prompt = buildRecruitmentSystemPrompt({ channelLabel: "WhatsApp", dateBlock: "\n\nFECHA" });
+
+  it("se presenta como el equipo de montaje y prohíbe mencionar el producto", () => {
+    expect(prompt).toContain("equipo de montaje");
+    expect(prompt).toMatch(/NUNCA menciones OmniTech/);
+  });
+
+  it("incluye las reglas del puesto", () => {
+    expect(prompt).toContain("Eso lo vemos en la entrevista con Paco");
+    expect(prompt).toContain("NO hacemos carga y descarga");
+    expect(prompt).toContain("Entrevista ayudante montador");
+    expect(prompt).toContain("Te dejo en la lista de espera y te escribimos en unos días");
+    expect(prompt).toContain("Esta semana estamos haciendo entrevistas. Te propongo día y hora");
+  });
+});
+
+describe("computeInterviewSlots", () => {
+  const hours = ["10:00", "11:00", "12:00", "17:00", "18:00"];
+
+  it("salta huecos ocupados, con menos de 2 h de margen y fines de semana; máx. 2 por día", () => {
+    // Lunes 30/11/2026 08:00 Madrid (07:00 UTC). Ocupado el lunes 10:00-10:30.
+    const now = new Date("2026-11-30T07:00:00Z");
+    const busy = [{ start: new Date("2026-11-30T09:00:00Z"), end: new Date("2026-11-30T09:30:00Z") }];
+    const slots = computeInterviewSlots({ now, daysAhead: 7, hours, busy, limit: 6 });
+
+    expect(slots.map((s) => `${s.date} ${s.start_time}`)).toEqual([
+      "2026-11-30 11:00", "2026-11-30 12:00",
+      "2026-12-01 10:00", "2026-12-01 11:00",
+      "2026-12-02 10:00", "2026-12-02 11:00",
+    ]);
+    expect(slots[0]!.label).toMatch(/lunes, 30 de noviembre de 2026 a las 11:00/);
+  });
+
+  it("un viernes por la tarde salta al lunes siguiente", () => {
+    const now = new Date("2026-12-04T17:00:00Z"); // viernes 18:00 Madrid
+    const slots = computeInterviewSlots({ now, daysAhead: 7, hours, busy: [], limit: 2 });
+    expect(slots.map((s) => s.date)).toEqual(["2026-12-07", "2026-12-07"]);
+  });
+});
+
+describe("formatCandidateSummary", () => {
+  it("incluye todos los datos y el estado", () => {
+    const text = formatCandidateSummary({
+      name: "Juan Pérez", contact: "+34600111222", channelLabel: "WhatsApp",
+      zone: "Vallecas", experience: "2 años montando cocinas", powerTools: "Sí, todas",
+      drivingLicense: "Sí", availability: "Jornada completa, ya", email: null,
+      status: "entrevista_agendada", appointmentLabel: "martes, 1 de diciembre de 2026 a las 10:00 (cita #7)",
+    });
+    expect(text).toContain("Nuevo candidato — Ayudante de montador");
+    expect(text).toContain("Juan Pérez");
+    expect(text).toContain("+34600111222 (WhatsApp)");
+    expect(text).toContain("✅ Entrevista agendada — martes, 1 de diciembre de 2026 a las 10:00 (cita #7)");
+    expect(text).not.toContain("Email:");
+  });
+});

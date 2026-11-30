@@ -60,6 +60,9 @@ export const TOOL_REGISTRY: AgentTool[] = [
   tool("get_repair_status",      "read",   "taller.read",    "omni_taller", ["estado de mi coche", "reparación", "vehículo"]),
   tool("create_repair_order",    "action", "taller.write",   "omni_taller", ["abrir orden", "nueva reparación"]),
   tool("update_repair_stage",    "action", "taller.write",   "omni_taller", ["cambiar la fase", "actualizar la reparación"]),
+  // Reclutamiento (modo reclutamiento de AVA — candidatos a ayudante de montador)
+  tool("get_interview_slots",    "read",   "calendar.read",  "crm", ["huecos para entrevista", "horario de entrevistas"]),
+  tool("register_candidate",     "action", "messages.write", "crm", ["registrar candidato", "candidato", "lista de espera"]),
 ];
 
 const BY_ID = new Map(TOOL_REGISTRY.map((t) => [t.id, t]));

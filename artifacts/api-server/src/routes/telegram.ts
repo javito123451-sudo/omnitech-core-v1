@@ -21,6 +21,9 @@ import { correlateInboundContact } from "../outreach/webhooks/inboundCorrelation
 import { executeSkill, getOpenAIFunctionsForChannel, isSkillAllowedForChannel } from "../skills";
 import { classifyIntent, intentToSkill, Intent, validateIntentParams } from "../intents/intentEngine";
 import { getProviderSingleton } from "../ai/types";
+// Modo reclutamiento (candidatos a ayudante de montador) — convive con el
+// modo comercial en el mismo bot. Ver recruitment/recruitmentMode.ts.
+import { resolveConversationMode, buildRecruitmentSystemPrompt, type AvaMode } from "../recruitment/recruitmentMode";
 
 // ── Two routers: one public (webhook), one authenticated ─────────────────────
 export const telegramWebhookRouter = Router(); // mounted before requireAuth
@@ -146,8 +149,13 @@ async function generateTelegramAIReply(params: {
   chatId:        number; // guest identity — used to build history when no CRM client is linked
   excludeMsgId?: number;  // ID of the just-saved inbound message — exclude from history
   client:        { id: number; name: string; status: string; leadScore?: string | null; company?: string | null; tags?: string | null; notes?: string | null } | null;
+  // "recruitment" → prompt y catálogo de reclutamiento; por defecto comercial.
+  mode?:         AvaMode;
 }): Promise<string | null> {
   const { orgId, orgName, text, senderName, chatId, excludeMsgId, client } = params;
+  const mode: AvaMode = params.mode ?? "commercial";
+  const isRecruitment = mode === "recruitment";
+  const skillChannel = isRecruitment ? "recruitment" : "customer";
 
   // ── 1. Fetch concurrently: KB, memory, and conversation history ──────────────
   const [kbEntries, memories, rawHistoryRows] = await Promise.all([
@@ -235,7 +243,12 @@ async function generateTelegramAIReply(params: {
   const dateBlock = `\n\n🗓️ FECHA Y HORA ACTUAL (Madrid): ${dateStr}, ${timeStr}. Usa esta fecha para interpretar "hoy", "mañana", "este jueves" etc. al agendar citas.`;
 
   // ── 3. System prompt ─────────────────────────────────────────────────────────
-  const systemPrompt = `Eres el asistente comercial inteligente de *${orgName}* en Telegram. Actúas como comercial consultivo senior.
+  // Modo reclutamiento: prompt propio SIN base de conocimiento, memoria del
+  // negocio ni ficha CRM — ese contexto es de OmniTech y no debe filtrarse
+  // a un candidato.
+  const systemPrompt = isRecruitment
+    ? buildRecruitmentSystemPrompt({ channelLabel: "Telegram", dateBlock })
+    : `Eres el asistente comercial inteligente de *${orgName}* en Telegram. Actúas como comercial consultivo senior.
 
 MISIÓN: Convertir cada conversación en una oportunidad de negocio real.
 
@@ -289,7 +302,7 @@ REGLA DE ALCANCE DE HERRAMIENTAS: En este canal SOLO tienes create_appointment, 
   // Restricted catalog: Telegram is an unauthenticated public channel, so AVA
   // only gets appointment self-service + escalate_to_human here — never the
   // full CRM/accounting catalog (see skills/index.ts).
-  const tgTools = getOpenAIFunctionsForChannel("customer");
+  const tgTools = getOpenAIFunctionsForChannel(skillChannel);
 
   // ── 5. Build messages array ───────────────────────────────────────────────────
   const loopMessages: import("../ai/types").Message[] = [
@@ -349,8 +362,8 @@ REGLA DE ALCANCE DE HERRAMIENTAS: En este canal SOLO tienes create_appointment, 
         // tool") — Telegram is a customer channel, so reject anything outside
         // the restricted catalog even if a tool call for it somehow comes
         // back from the model.
-        if (!isSkillAllowedForChannel(tName, "customer")) {
-          console.warn(`[TG Tool] ⛔ Blocked disallowed tool call for customer channel: ${tName}`);
+        if (!isSkillAllowedForChannel(tName, skillChannel)) {
+          console.warn(`[TG Tool] ⛔ Blocked disallowed tool call for ${skillChannel} channel: ${tName}`);
           toolResponseMessages.push({
             role:         "tool",
             tool_call_id: tc.id,
@@ -364,9 +377,11 @@ REGLA DE ALCANCE DE HERRAMIENTAS: En este canal SOLO tienes create_appointment, 
           tArgs,
           orgId,
           {
-            client: client ? { id: client.id, name: client.name } : null,
+            // En reclutamiento la entrevista es SIEMPRE cita de invitado.
+            client: client && !isRecruitment ? { id: client.id, name: client.name } : null,
             channel: "telegram",
             lastAppointmentId,
+            meta: { externalName: senderName || null, mode },
             // Always populated — lets guest (no-client) skills resolve "my
             // appointment" from the sender's chat_id, not just from
             // conversation-turn memory (see FIX-AU / guest appointment actions).
@@ -944,8 +959,14 @@ async function processIncomingTelegramMessage(orgId: number, msg: TgMessage): Pr
     return;
   }
 
-  const isAccepted = ACCEPTANCE_RE.test(trimmed);
-  const isRejected = !isAccepted && REJECTION_RE.test(trimmed);
+  // ── Modo de la conversación (comercial / reclutamiento), por chat_id ──────
+  const convMode = await resolveConversationMode({ orgId, channel: "telegram", externalId: String(chatId), text });
+  const isRecruitment = convMode === "recruitment";
+
+  // En reclutamiento "vale" / "perfecto" de un candidato no es aceptar un
+  // presupuesto — siempre se va al flujo de IA.
+  const isAccepted = !isRecruitment && ACCEPTANCE_RE.test(trimmed);
+  const isRejected = !isRecruitment && !isAccepted && REJECTION_RE.test(trimmed);
 
   // 1. Try to find a matching client by Telegram chat_id stored in notes/phone
   //    Fall back to name-based fuzzy match
@@ -988,7 +1009,11 @@ async function processIncomingTelegramMessage(orgId: number, msg: TgMessage): Pr
   const isTransactionalIntent = TRANSACTIONAL_INTENT_RE.test(text) || LEAD_HOT_RE.test(text);
   const hasContactData        = hasValidContactData(text);
 
-  if (!client && (senderName || username)) {
+  if (isRecruitment) {
+    // Candidatos a ayudante de montador: nunca se crean como lead en el CRM
+    // ("entrevista", "cita"… disparaban CRM-LEAD-003).
+    console.log(`[AVA Reclutamiento] chat_id=${chatIdStr} — sin creación de lead`);
+  } else if (!client && (senderName || username)) {
     if (isGreetingOnly || isCommandMsg) {
       // CRM-001: pure greeting or /start — handled via static welcome below, no lead
       console.log(`[CRM-001] Greeting/command from unknown contact (chat_id=${chatIdStr}) — skipping lead creation`);
@@ -1074,7 +1099,7 @@ async function processIncomingTelegramMessage(orgId: number, msg: TgMessage): Pr
     );
   }
 
-  if (client) {
+  if (client && !isRecruitment) {
     // ── Phase 3: Lead Intelligence detection ─────────────────────────────────
     const trimmedLower = text.toLowerCase();
     let newLeadScore: string | null = null;
@@ -1121,7 +1146,9 @@ async function processIncomingTelegramMessage(orgId: number, msg: TgMessage): Pr
     }
 
     // ── CRM-001: Greeting or command from unknown contact → static welcome, no AI call ──
-    if (!client && (isGreetingOnly || isCommandMsg)) {
+    // (En reclutamiento no: un "hola" de un candidato ya identificado debe
+    // seguir con sus preguntas, no con la bienvenida comercial.)
+    if (!client && !isRecruitment && (isGreetingOnly || isCommandMsg)) {
       const [orgRow] = await db.select({ name: organizationsTable.name })
         .from(organizationsTable).where(eq(organizationsTable.id, orgId));
       const orgLabel = orgRow?.name ?? "nuestro equipo";
@@ -1156,6 +1183,7 @@ async function processIncomingTelegramMessage(orgId: number, msg: TgMessage): Pr
       chatId,
       excludeMsgId: savedInboundId,
       client: client ?? null,
+      mode:   convMode,
     });
 
     console.log(`[Telegram AI] reply generated=${!!aiReply} | len=${aiReply?.length ?? 0}`);
@@ -2075,3 +2103,6 @@ export async function autoSetupTelegramWebhooks(baseUrl: string): Promise<void> 
     console.error("[Telegram] autoSetupTelegramWebhooks error:", err);
   }
 }
+
+// Solo para tests de integración (simulación de conversaciones completas).
+export { processIncomingTelegramMessage as processIncomingTelegramMessageForTests };

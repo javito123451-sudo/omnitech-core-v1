@@ -11,6 +11,16 @@ import {
   listSkills,
 } from "../index";
 
+const RECRUITMENT_ALLOWED = [
+  "get_interview_slots",
+  "create_appointment",
+  "reschedule_appointment",
+  "cancel_appointment",
+  "get_appointments",
+  "register_candidate",
+  "escalate_to_human",
+];
+
 const CUSTOMER_ALLOWED = [
   "create_appointment",
   "reschedule_appointment",
@@ -74,5 +84,29 @@ describe("AVA skill catalog — channel isolation", () => {
 
   it("a made-up / hallucinated tool name is rejected on customer channels", () => {
     expect(isSkillAllowedForChannel("delete_all_clients", "customer")).toBe(false);
+  });
+
+  // ── Modo reclutamiento ────────────────────────────────────────────────────
+  it("the recruitment catalog is exactly the recruitment self-service skills", () => {
+    const ids = getOpenAIFunctionsForChannel("recruitment").map((f) => f.function.name);
+    expect(new Set(ids)).toEqual(new Set(RECRUITMENT_ALLOWED));
+  });
+
+  it.each(MUST_STAY_INTERNAL_ONLY)(
+    "isSkillAllowedForChannel rejects '%s' on the recruitment channel",
+    (id) => {
+      expect(isSkillAllowedForChannel(id, "recruitment")).toBe(false);
+    },
+  );
+
+  it.each(["get_interview_slots", "register_candidate"])(
+    "recruitment-only skill '%s' is NOT offered on the commercial customer channel",
+    (id) => {
+      expect(isSkillAllowedForChannel(id, "customer")).toBe(false);
+    },
+  );
+
+  it("get_repair_status (taller) stays out of the recruitment channel", () => {
+    expect(isSkillAllowedForChannel("get_repair_status", "recruitment")).toBe(false);
   });
 });

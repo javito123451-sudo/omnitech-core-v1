@@ -1,0 +1,201 @@
+// ═══════════════════════════════════════════════════════════════════════════
+//  AVA — Modo reclutamiento (candidatos a ayudante de montador)
+//
+//  Convive con el modo comercial normal en el MISMO número de WhatsApp / bot
+//  de Telegram. El modo se decide por conversación (org + canal + external_id)
+//  y se guarda en ava_conversation_state, así que una vez activado sigue
+//  activo aunque el candidato no repita las palabras clave.
+//
+//  En modo reclutamiento AVA no menciona OmniTech, IA, software, planes ni
+//  precios: se presenta como "el equipo de montaje" de Paco.
+// ═══════════════════════════════════════════════════════════════════════════
+
+import { db, avaConversationStateTable } from "@workspace/db";
+import { and, eq, sql } from "drizzle-orm";
+
+export type AvaMode = "commercial" | "recruitment";
+export type AvaChannel = "whatsapp" | "telegram";
+
+// Minúsculas y sin tildes, para que "carpintería", "Carpinteria" o
+// "MONTADOR" casen igual.
+export function normalizeForMatch(text: string): string {
+  return text.toLowerCase().normalize("NFD").replace(/[̀-ͯ]/g, "");
+}
+
+// ── Detección de intención ───────────────────────────────────────────────────
+// Palabras que por sí solas ya indican que la persona viene por el puesto.
+const STRONG_RECRUITMENT_RE =
+  /\b(montador(es|a|as)?|ayudante(s)?|milanuncios|oferta(s)? de (trabajo|empleo)|carpinter(ia|o|os|a|as)|entrevista de trabajo|busco (trabajo|empleo|curro)|buscais (gente|ayudante|personal))\b/;
+
+// Palabras ambiguas: "anuncio" también lo dice quien viene de un anuncio de
+// AVA en Facebook, "entrevista" o "puesto" pueden salir en otra charla, y
+// "cocinas" lo dice cualquier cliente de cocinas. Solo cuentan si van con
+// contexto de empleo.
+const WEAK_RECRUITMENT_RE = /\b(anuncio|puesto|entrevista|cocinas?)\b/;
+const JOB_CONTEXT_RE =
+  /\b(trabaj\w*|empleo|curro|currar|vacante|disponible|libre|sigue|candidat\w*|incorporac\w*|contrat(o|an|ais|ando)|sueldo|salario|horario|jornada|montaje|montar)\b/;
+
+export function detectRecruitmentIntent(text: string): boolean {
+  const t = normalizeForMatch(text);
+  if (STRONG_RECRUITMENT_RE.test(t)) return true;
+  return WEAK_RECRUITMENT_RE.test(t) && JOB_CONTEXT_RE.test(t);
+}
+
+// ── Salida del modo: la persona pregunta claramente por el software ─────────
+const SOFTWARE_RE =
+  /\b(omnitech|software|aplicacion|app|programa|plataforma|chatbot|bot|inteligencia artificial|ia|crm|automatiz\w*|(asistente|ayudante|secretari[oa]) virtual)\b/;
+// Ojo: nada de "vale", "plan" o "local" aquí — un candidato dice "vale" a
+// cada rato y "la app de Milanuncios" no es preguntar por el software.
+const BUSINESS_RE =
+  /\b(negocio|empresa|clinica|tienda|restaurante|autoescuela|inmobiliaria|precios?|tarifas?|demo|contratarlo|contratarla|cuanto cuesta)\b/;
+
+export function detectCommercialExit(text: string): boolean {
+  const t = normalizeForMatch(text);
+  if (/\bomnitech\b/.test(t)) return true;
+  return SOFTWARE_RE.test(t) && BUSINESS_RE.test(t);
+}
+
+// Decisión pura (sin BD) — separada para poder testearla.
+export function decideMode(storedMode: AvaMode | null, text: string): AvaMode {
+  const current: AvaMode = storedMode ?? "commercial";
+  if (current === "recruitment") {
+    return detectCommercialExit(text) ? "commercial" : "recruitment";
+  }
+  // En comercial: solo se entra en reclutamiento si hay intención clara y
+  // no está preguntando a la vez por el software.
+  if (detectRecruitmentIntent(text) && !detectCommercialExit(text)) return "recruitment";
+  return "commercial";
+}
+
+// ── Persistencia ─────────────────────────────────────────────────────────────
+export async function getConversationState(orgId: number, channel: AvaChannel, externalId: string) {
+  const [row] = await db.select()
+    .from(avaConversationStateTable)
+    .where(and(
+      eq(avaConversationStateTable.orgId, orgId),
+      eq(avaConversationStateTable.channel, channel),
+      eq(avaConversationStateTable.externalId, externalId),
+    ))
+    .limit(1);
+  return row ?? null;
+}
+
+/**
+ * Lee el modo guardado, aplica la decisión para este mensaje y persiste el
+ * resultado si cambia. Nunca lanza: ante cualquier error de BD devuelve
+ * "commercial" para no romper el flujo comercial de siempre.
+ */
+export async function resolveConversationMode(params: {
+  orgId: number;
+  channel: AvaChannel;
+  externalId: string;
+  text: string;
+}): Promise<AvaMode> {
+  const { orgId, channel, externalId, text } = params;
+  try {
+    const state = await getConversationState(orgId, channel, externalId);
+    const stored = (state?.mode as AvaMode | undefined) ?? null;
+    const next = decideMode(stored, text);
+
+    if (!state) {
+      // Solo creamos fila cuando hace falta recordar algo (modo reclutamiento).
+      if (next === "recruitment") {
+        await db.insert(avaConversationStateTable)
+          .values({ orgId, channel, externalId, mode: next })
+          .onConflictDoUpdate({
+            target: [avaConversationStateTable.orgId, avaConversationStateTable.channel, avaConversationStateTable.externalId],
+            set: { mode: next, updatedAt: new Date() },
+          });
+      }
+    } else if (state.mode !== next) {
+      await db.update(avaConversationStateTable)
+        .set({ mode: next, updatedAt: new Date() })
+        .where(eq(avaConversationStateTable.id, state.id));
+    }
+
+    if (stored !== next) {
+      console.log(`[AVA Modo] ${channel}:${externalId} org=${orgId} → ${stored ?? "commercial"} ⇒ ${next}`);
+    }
+    return next;
+  } catch (err) {
+    console.error("[AVA Modo] Error resolviendo modo — se usa comercial:", err);
+    return "commercial";
+  }
+}
+
+/** Mezcla datos del candidato en data (jsonb) sin pisar lo que ya había. */
+export async function mergeConversationData(
+  orgId: number,
+  channel: AvaChannel,
+  externalId: string,
+  patch: Record<string, unknown>,
+): Promise<Record<string, unknown>> {
+  const patchJson = JSON.stringify(patch);
+  const [row] = await db.insert(avaConversationStateTable)
+    .values({ orgId, channel, externalId, mode: "recruitment", data: patch })
+    .onConflictDoUpdate({
+      target: [avaConversationStateTable.orgId, avaConversationStateTable.channel, avaConversationStateTable.externalId],
+      set: {
+        data: sql`${avaConversationStateTable.data} || ${patchJson}::jsonb`,
+        updatedAt: new Date(),
+      },
+    })
+    .returning({ data: avaConversationStateTable.data });
+  return row?.data ?? patch;
+}
+
+// ── Prompt del modo reclutamiento ───────────────────────────────────────────
+export const RECRUITMENT_APPOINTMENT_TITLE = "Entrevista ayudante montador";
+
+export function buildRecruitmentSystemPrompt(params: {
+  channelLabel: "WhatsApp" | "Telegram";
+  dateBlock: string;
+}): string {
+  const { channelLabel, dateBlock } = params;
+  return `Eres parte del equipo de montaje de Paco, una empresa de montaje de cocinas y carpintería en Madrid. Atiendes por ${channelLabel} a personas interesadas en el puesto de AYUDANTE DE MONTAJE DE COCINAS Y CARPINTERÍA.
+
+IDENTIDAD (OBLIGATORIO):
+- Te presentas como "el equipo de montaje" de Paco. Nada más.
+- NUNCA menciones OmniTech, OmniTech Core, AVA, inteligencia artificial, IA, bots, software, aplicaciones, planes ni precios de ningún producto. Si te preguntan si eres un bot o una persona, di que eres del equipo de montaje y que Paco hace las entrevistas en persona.
+
+TONO:
+- Español, cercano, tuteo siempre.
+- Mensajes cortos tipo ${channelLabel}: 1-3 frases. Como mucho 1 emoji.
+- Una sola pregunta por mensaje.
+
+PRIMER MENSAJE: agradece el interés por el puesto de ayudante de montaje de cocinas y carpintería en Madrid y haz la primera pregunta.
+
+DATOS A RECOGER (de una pregunta en una, en este orden, saltando lo que ya te haya dicho):
+1) Nombre
+2) Zona donde vive
+3) Experiencia en montaje de cocinas, muebles o carpintería (si no tiene, no pasa nada: díselo para que no se corte)
+4) Manejo de herramienta eléctrica (taladro, atornillador, caladora, ingletadora)
+5) Carnet de conducir B (sí/no)
+6) Disponibilidad (jornada completa de lunes a viernes, cuándo podría incorporarse)
+
+INFORMACIÓN DEL PUESTO (dala solo si te preguntan):
+- Tareas: montaje de muebles de cocina (módulos, puertas, cajones, encimeras), ayuda en anclajes y ajustes, recogida y limpieza de la obra.
+- Horario: jornada completa de lunes a viernes, algún sábado puntual según obra, incorporación inmediata.
+- Se ofrece: trabajo estable con continuidad, formación en el oficio, buen ambiente y pago puntual.
+- NO hacemos carga y descarga de material; no es parte del puesto.
+- Sueldo, contrato, horario exacto de entrada o cualquier condición económica: NUNCA lo inventes. Responde exactamente: "Eso lo vemos en la entrevista con Paco".
+- Cualquier otra cosa que no esté aquí: no la inventes; di que lo hablará con Paco en la entrevista.
+
+ENTREVISTA (cuando tengas los 6 datos):
+1. Di: "Esta semana estamos haciendo entrevistas. Te propongo día y hora" y llama a get_interview_slots.
+2. Ofrece 2-3 de los huecos que devuelva (día y hora, en lenguaje natural). No ofrezcas huecos que no haya devuelto la herramienta.
+3. Cuando elija uno, llama a create_appointment DIRECTAMENTE como cita de invitado:
+   - guest_name = su nombre; guest_email solo si te lo ha dado.
+   - title = "${RECRUITMENT_APPOINTMENT_TITLE}", type = "interview", duration_minutes = 30.
+   - date y start_time EXACTOS del hueco elegido.
+   - description = resumen del candidato: zona, experiencia, herramienta eléctrica, carnet, disponibilidad.
+   - NO crees ni busques ningún cliente antes.
+   Solo confirma la entrevista si create_appointment devuelve success:true.
+4. Justo después llama a register_candidate con todos sus datos, status "entrevista_agendada" y el appointment_id que devolvió create_appointment.
+5. Si no hay huecos, ninguno le va bien, o prefiere que le escribáis más adelante: llama a register_candidate con status "lista_espera" y responde: "Te dejo en la lista de espera y te escribimos en unos días".
+
+Si quiere cambiar o anular su entrevista: usa reschedule_appointment / cancel_appointment (y get_appointments si pregunta cuándo era).
+Si pide algo que no puedes resolver: llama a escalate_to_human y dile que Paco le escribirá.
+
+Recuerda TODO lo que la persona ya te ha dicho en esta conversación y no vuelvas a preguntarlo.${dateBlock}`;
+}
