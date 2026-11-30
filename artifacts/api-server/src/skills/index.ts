@@ -38,6 +38,8 @@ import {
   getRepairStatusSkill, createRepairOrderSkill, updateRepairStageSkill,
 } from "./tallerSkills";
 
+import { getInterviewSlotsSkill, registerCandidateSkill } from "./recruitmentSkills";
+
 // ═══════════════════════════════════════════════════════════════════════════
 // Registry
 // ═══════════════════════════════════════════════════════════════════════════
@@ -65,6 +67,8 @@ const SKILLS: SkillDefinition[] = [
   getRepairStatusSkill,
   createRepairOrderSkill,
   updateRepairStageSkill,
+  getInterviewSlotsSkill,
+  registerCandidateSkill,
 ];
 
 const SKILL_MAP: Map<string, SkillDefinition> = new Map(SKILLS.map(s => [s.id, s]));
@@ -192,6 +196,29 @@ const CUSTOMER_CHANNEL_SKILL_IDS = new Set([
   "get_repair_status",
 ]);
 
+// ── Catálogo del modo reclutamiento (WhatsApp/Telegram) ──────────────────────
+// Cuando una conversación está en modo reclutamiento (candidatos a ayudante
+// de montador — ver recruitment/recruitmentMode.ts) AVA solo puede: ver
+// huecos de entrevista, agendar/mover/anular SU entrevista como invitado,
+// registrar al candidato (aviso a Paco) y escalar. Sigue siendo un canal
+// público: nada de CRM, contabilidad, presupuestos ni tareas. Y al revés: las
+// skills de reclutamiento NO se ofrecen en el catálogo comercial "customer".
+const RECRUITMENT_CHANNEL_SKILL_IDS = new Set([
+  "get_interview_slots",
+  "create_appointment",
+  "reschedule_appointment",
+  "cancel_appointment",
+  "get_appointments",
+  "register_candidate",
+  "escalate_to_human",
+]);
+
+export type SkillChannel = "customer" | "recruitment" | "internal";
+
+function allowedIdsFor(channel: Exclude<SkillChannel, "internal">): Set<string> {
+  return channel === "recruitment" ? RECRUITMENT_CHANNEL_SKILL_IDS : CUSTOMER_CHANNEL_SKILL_IDS;
+}
+
 type OpenAIFunctionSchema = Array<{
   type: "function";
   function: {
@@ -241,9 +268,11 @@ export function getOpenAIFunctions(): OpenAIFunctionSchema {
 //  - "customer": WhatsApp/Telegram — restricted to appointment self-service +
 //    escalate_to_human, nothing else.
 //  - "internal": same full catalog as getOpenAIFunctions().
-export function getOpenAIFunctionsForChannel(channel: "customer" | "internal"): OpenAIFunctionSchema {
+//  - "recruitment": WhatsApp/Telegram en modo reclutamiento (ver arriba).
+export function getOpenAIFunctionsForChannel(channel: SkillChannel): OpenAIFunctionSchema {
   if (channel === "internal") return buildOpenAIFunctions(SKILLS);
-  return buildOpenAIFunctions(SKILLS.filter(s => CUSTOMER_CHANNEL_SKILL_IDS.has(s.id)));
+  const allowed = allowedIdsFor(channel);
+  return buildOpenAIFunctions(SKILLS.filter(s => allowed.has(s.id)));
 }
 
 // Hard, code-level gate — NOT just "the tool list we handed the model doesn't
@@ -251,7 +280,7 @@ export function getOpenAIFunctionsForChannel(channel: "customer" | "internal"): 
 // this before calling executeSkill() for a tool call that came back from the
 // model, so a jailbroken/confused model emitting a disallowed function name
 // can't reach accounting/CRM/quote/task skills through a customer channel.
-export function isSkillAllowedForChannel(skillId: string, channel: "customer" | "internal"): boolean {
+export function isSkillAllowedForChannel(skillId: string, channel: SkillChannel): boolean {
   if (channel === "internal") return true;
-  return CUSTOMER_CHANNEL_SKILL_IDS.has(skillId);
+  return allowedIdsFor(channel).has(skillId);
 }

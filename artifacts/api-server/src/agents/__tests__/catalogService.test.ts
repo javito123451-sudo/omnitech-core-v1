@@ -11,10 +11,10 @@ const cfg = { openai: { implemented: true }, claude: { implemented: false }, gem
 describe("catálogo de tools", () => {
   const catalog = buildToolCatalog(TOOL_REGISTRY, listSkills());
 
-  it("devuelve las 22 tools registradas: 11 de lectura y 11 de acción", () => {
-    expect(catalog).toHaveLength(22);
-    expect(catalog.filter((t) => t.kind === "read")).toHaveLength(11);
-    expect(catalog.filter((t) => t.kind === "action")).toHaveLength(11);
+  it("devuelve las 24 tools registradas: 12 de lectura y 12 de acción", () => {
+    expect(catalog).toHaveLength(24);
+    expect(catalog.filter((t) => t.kind === "read")).toHaveLength(12);
+    expect(catalog.filter((t) => t.kind === "action")).toHaveLength(12);
   });
 
   it("los ids son únicos y coinciden exactamente con TOOL_REGISTRY y con el Skill Engine", () => {

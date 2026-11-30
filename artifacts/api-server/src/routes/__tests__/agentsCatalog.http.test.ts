@@ -53,14 +53,14 @@ beforeEach(() => {
 const get = (path: string) => fetch(`${base}${path}`);
 
 describe("GET /catalog/tools", () => {
-  it("con agents.read devuelve el catálogo: 22 tools, 11 de lectura y 11 de acción, ids únicos", async () => {
+  it("con agents.read devuelve el catálogo: 24 tools, 12 de lectura y 12 de acción, ids únicos", async () => {
     const res = await get("/catalog/tools");
     expect(res.status).toBe(200);
     const body = await res.json() as Array<{ id: string; kind: string; permission: string; module: string; params: unknown[]; description: string }>;
-    expect(body).toHaveLength(22);
-    expect(body.filter((t) => t.kind === "read")).toHaveLength(11);
-    expect(body.filter((t) => t.kind === "action")).toHaveLength(11);
-    expect(new Set(body.map((t) => t.id)).size).toBe(22);
+    expect(body).toHaveLength(24);
+    expect(body.filter((t) => t.kind === "read")).toHaveLength(12);
+    expect(body.filter((t) => t.kind === "action")).toHaveLength(12);
+    expect(new Set(body.map((t) => t.id)).size).toBe(24);
     for (const t of body) {
       expect(t.permission).toBeTruthy();
       expect(t.module).toBeTruthy();

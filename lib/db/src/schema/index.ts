@@ -42,3 +42,4 @@ export * from "./ai-agent-runtime";
 export * from "./omnicredits";
 export * from "./ai-pricing";
 export * from "./trabajos";
+export * from "./conversationState";

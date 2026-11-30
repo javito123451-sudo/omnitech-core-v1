@@ -41,6 +41,9 @@ import { pauseAutopilotOnReply } from "../utils/autopilotPause";
 // corresponda inequívocamente a una conversación de OmniSeller.
 import { processOutreachEvent } from "../outreach/webhooks/eventProcessor";
 import { correlateInboundContact } from "../outreach/webhooks/inboundCorrelation";
+// Modo reclutamiento (candidatos a ayudante de montador) — convive con el
+// modo comercial en el mismo número. Ver recruitment/recruitmentMode.ts.
+import { resolveConversationMode, buildRecruitmentSystemPrompt, type AvaMode } from "../recruitment/recruitmentMode";
 
 export const whatsappRouter = Router();
 export const whatsappWebhookRouter = Router();
@@ -159,11 +162,18 @@ async function generateWhatsAppAIReply(params: {
   fromPhone:  string;
   client:     { id: number; name: string; status: string; company?: string | null; tags?: string | null; notes?: string | null; leadScore?: string | null } | null;
   excludeMsgId?: number;
+  // "recruitment" → prompt y catálogo de reclutamiento; por defecto el
+  // comportamiento comercial de siempre.
+  mode?:        AvaMode;
+  contactName?: string;
 }): Promise<string | null> {
   const apiKey = process.env["OPENAI_API_KEY"];
   if (!apiKey) return null;
 
-  const { orgId, orgName, text, fromPhone, client, excludeMsgId } = params;
+  const { orgId, orgName, text, fromPhone, client, excludeMsgId, contactName } = params;
+  const mode: AvaMode = params.mode ?? "commercial";
+  const isRecruitment = mode === "recruitment";
+  const skillChannel = isRecruitment ? "recruitment" : "customer";
 
   // ── 1. Fetch concurrently: KB, memory, and conversation history ─────────────
   const [kbEntries, memories, rawHistoryRows] = await Promise.all([
@@ -239,7 +249,12 @@ async function generateWhatsAppAIReply(params: {
   const dateBlock = `\n\n🗓️ FECHA Y HORA ACTUAL (Madrid): ${dateStr}, ${timeStr}. Usa esta fecha para interpretar "hoy", "mañana", "este jueves" etc. al agendar citas.`;
 
   // ── 3. System prompt (same rules as Telegram, adapted for WhatsApp) ───────
-  const systemPrompt = `Eres el asistente comercial inteligente de *${orgName}* en WhatsApp Business. Actúas como comercial consultivo senior.
+  // Modo reclutamiento: prompt propio SIN base de conocimiento, memoria del
+  // negocio ni ficha CRM — ese contexto es de OmniTech y no debe filtrarse
+  // a un candidato.
+  const systemPrompt = isRecruitment
+    ? buildRecruitmentSystemPrompt({ channelLabel: "WhatsApp", dateBlock })
+    : `Eres el asistente comercial inteligente de *${orgName}* en WhatsApp Business. Actúas como comercial consultivo senior.
 
 MISIÓN: Convertir cada conversación en una oportunidad de negocio real.
 
@@ -294,7 +309,7 @@ REGLA DE ALCANCE DE HERRAMIENTAS: En este canal SOLO tienes create_appointment, 
   // Restricted catalog: WhatsApp is an unauthenticated public channel, so AVA
   // only gets appointment self-service + escalate_to_human here — never the
   // full CRM/accounting catalog (see skills/index.ts).
-  const waTools = getOpenAIFunctionsForChannel("customer");
+  const waTools = getOpenAIFunctionsForChannel(skillChannel);
 
   // ── 5. Build messages array ───────────────────────────────────────────────
   const loopMessages: import("../ai/types").Message[] = [
@@ -352,8 +367,8 @@ REGLA DE ALCANCE DE HERRAMIENTAS: En este canal SOLO tienes create_appointment, 
         // tool") — WhatsApp is a customer channel, so reject anything outside
         // the restricted catalog even if a tool call for it somehow comes
         // back from the model.
-        if (!isSkillAllowedForChannel(tName, "customer")) {
-          console.warn(`[WA Tool] ⛔ Blocked disallowed tool call for customer channel: ${tName}`);
+        if (!isSkillAllowedForChannel(tName, skillChannel)) {
+          console.warn(`[WA Tool] ⛔ Blocked disallowed tool call for ${skillChannel} channel: ${tName}`);
           toolResponseMessages.push({
             role:         "tool",
             tool_call_id: tc.id,
@@ -368,9 +383,12 @@ REGLA DE ALCANCE DE HERRAMIENTAS: En este canal SOLO tienes create_appointment, 
           tArgs,
           orgId,
           {
-            client: client ? { id: client.id, name: client.name } : null,
+            // En reclutamiento la entrevista es SIEMPRE cita de invitado,
+            // aunque el número coincida con un cliente del CRM.
+            client: client && !isRecruitment ? { id: client.id, name: client.name } : null,
             channel: "whatsapp",
             lastAppointmentId,
+            meta: { externalName: contactName ?? null, mode },
             // Always populated — lets guest (no-client) skills resolve "my
             // appointment" from the sender's phone number, not just from
             // conversation-turn memory (see FIX-AU / guest appointment actions).
@@ -626,8 +644,13 @@ async function processIncomingMessage(payload: {
     return;
   }
 
+  // ── Modo de la conversación (comercial / reclutamiento), por external_id ──
+  const convMode = await resolveConversationMode({ orgId, channel: "whatsapp", externalId: fromPhone, text });
+  const isRecruitment = convMode === "recruitment";
+
   // ── Phase 3: Lead Intelligence — solo si existe cliente CRM vinculado ──────
-  if (client) {
+  // (no en reclutamiento: un candidato diciendo "me interesa" no es un lead)
+  if (client && !isRecruitment) {
     const trimmedLower = text.toLowerCase();
     let newLeadScore: string | null = null;
     if (LEAD_HOT_RE.test(trimmedLower)) {
@@ -722,7 +745,9 @@ async function processIncomingMessage(payload: {
   });
 
   // ── 7. Keyword path: acceptance / rejection con presupuesto — requiere cliente CRM ──
-  if (client && (isAccepted || isRejected) && quote) {
+  // En reclutamiento se salta: "vale" / "perfecto" de un candidato no es
+  // aceptar un presupuesto.
+  if (!isRecruitment && client && (isAccepted || isRejected) && quote) {
 
     const newQuoteStatus = isAccepted ? "accepted" : "rejected";
     const activityType   = isAccepted ? "quote_accepted" : "quote_rejected";
@@ -840,7 +865,7 @@ async function processIncomingMessage(payload: {
 
   // ── 8. AI reply for all other messages (no keyword match, or keyword without quote) ──
   const senderLabel = client?.name ?? `+${normalizedIncoming}`;
-  console.log(`[WA] PASO 7 — Llamada a la IA para ${senderLabel} org=${orgId}`);
+  console.log(`[WA] PASO 7 — Llamada a la IA para ${senderLabel} org=${orgId} modo=${convMode}`);
   const aiReply = await generateWhatsAppAIReply({
     orgId,
     orgName,
@@ -848,6 +873,8 @@ async function processIncomingMessage(payload: {
     fromPhone,
     client,
     excludeMsgId: savedInboundId,
+    mode:         convMode,
+    contactName,
   });
 
   if (!aiReply) {
@@ -1932,3 +1959,6 @@ whatsappRouter.post("/conversations/:clientId/reply", requirePermission("whatsap
     res.status(500).json({ error: String(err) });
   }
 });
+
+// Solo para tests de integración (simulación de conversaciones completas).
+export { processIncomingMessage as processIncomingWhatsAppMessageForTests };
