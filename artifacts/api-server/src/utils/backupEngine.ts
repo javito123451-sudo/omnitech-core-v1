@@ -4,6 +4,7 @@ import { createHash }        from "crypto";
 import { join }              from "path";
 import { db }                from "@workspace/db";
 import { sql }               from "drizzle-orm";
+import { runDailyNeonSnapshot } from "./neonSnapshots";
 
 // ── Config ────────────────────────────────────────────────────────────────────
 export const BACKUPS_DIR     = process.env["BACKUPS_DIR"]
@@ -314,16 +315,40 @@ export function getDiskUsage(): number {
   }
 }
 
+/**
+ * Copia diaria automática = snapshot de Neon (ver utils/neonSnapshots.ts).
+ * Antes se hacía pg_dump + JSON a disco, pero en Render free el disco se borra
+ * en cada despliegue/hibernación y pg_dump no está instalado: fallaba a diario
+ * y, aunque funcionara, las copias se perdían. Las copias en archivo siguen
+ * disponibles a mano desde el panel (POST /backups).
+ *
+ * Como Render free despierta varias veces al día, el job corre en cada
+ * arranque pero solo crea un snapshot por día (Madrid).
+ */
 export async function runDailyBackupJob(): Promise<void> {
   console.log("[BackupScheduler] Starting daily backup run…");
   try {
-    await runBackup("full_db", null, "auto:scheduler");
-    await runBackup("config",  null, "auto:scheduler");
-    await runBackup("audit",   null, "auto:scheduler");
+    const outcome = await runDailyNeonSnapshot();
+    if (outcome.status === "skipped") {
+      console.warn(`[BackupScheduler] Snapshot de Neon omitido: ${outcome.reason}`);
+    } else if (outcome.status === "already_today") {
+      console.log(`[BackupScheduler] Ya hay snapshot de hoy (${outcome.snapshot.name}) — nada que hacer.`);
+    } else {
+      await db.execute(sql`
+        INSERT INTO backup_jobs (type, status, triggered_by, file_name, metadata, completed_at)
+        VALUES ('neon_snapshot', 'completed', 'auto:scheduler', ${outcome.snapshot.name},
+                ${JSON.stringify({ snapshotId: outcome.snapshot.id, replaced: outcome.replaced })}::jsonb, NOW())
+      `);
+      console.log(`[BackupScheduler] ✅ Snapshot de Neon creado: ${outcome.snapshot.name} (sustituye: ${outcome.replaced.join(", ") || "—"})`);
+    }
     const pruned = await applyRetention();
-    console.log(`[BackupScheduler] Daily backup completed. Pruned ${pruned} expired backups.`);
+    if (pruned) console.log(`[BackupScheduler] Pruned ${pruned} expired backups.`);
   } catch (err) {
     console.error("[BackupScheduler] Daily backup failed:", String(err));
+    await db.execute(sql`
+      INSERT INTO backup_jobs (type, status, triggered_by, error, completed_at)
+      VALUES ('neon_snapshot', 'failed', 'auto:scheduler', ${String(err).slice(0, 2000)}, NOW())
+    `).catch(() => undefined);
   }
 }
 
