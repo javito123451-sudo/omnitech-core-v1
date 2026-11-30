@@ -13,6 +13,7 @@ import { useClerk, useUser } from "@clerk/react";
 import { useOrg, clearSidebarCacheForOrg } from "@/lib/orgContext";
 import { useSuperAdmin } from "@/hooks/useSuperAdmin";
 import { authFetch } from "@/lib/authFetch";
+import NotificationBell from "@/components/layout/NotificationBell";
 import { AvaProvider } from "@/components/ava/AvaContext";
 import AvaFloatingButton from "@/components/ava/AvaFloatingButton";
 import AvaPanel from "@/components/ava/AvaPanel";
@@ -339,13 +340,14 @@ export default function MainLayout({ children }: { children: ReactNode }) {
 
       {/* ── Desktop Sidebar ───────────────────────────────────────────── */}
       <aside className="hidden md:flex w-60 border-r border-border bg-card flex-col shrink-0">
-        <div className="h-14 flex items-center px-5 border-b border-border">
+        <div className="h-14 flex items-center justify-between pl-5 pr-3 border-b border-border">
           <Link href="/dashboard" className="flex items-center gap-2 group cursor-pointer">
             <div className="text-primary group-hover:drop-shadow-[0_0_8px_rgba(59,130,246,0.8)] transition-all">
               <Hexagon className="w-5 h-5 fill-primary/20" />
             </div>
             <span className="font-bold text-base tracking-tight">OMNITECH</span>
           </Link>
+          <NotificationBell align="start" />
         </div>
 
         {org && (
@@ -461,14 +463,17 @@ export default function MainLayout({ children }: { children: ReactNode }) {
             <Hexagon className="w-5 h-5 text-primary fill-primary/20" />
             <span className="font-bold text-sm tracking-tight">OMNITECH</span>
           </Link>
-          <button
-            type="button"
-            className="flex items-center justify-center w-10 h-10 text-muted-foreground hover:text-foreground transition-colors rounded-lg touch-manipulation"
-            onClick={handleSignOut}
-            aria-label="Cerrar sesión"
-          >
-            <LogOut className="w-4 h-4" />
-          </button>
+          <div className="flex items-center gap-1">
+            <NotificationBell align="end" className="w-10 h-10" />
+            <button
+              type="button"
+              className="flex items-center justify-center w-10 h-10 text-muted-foreground hover:text-foreground transition-colors rounded-lg touch-manipulation"
+              onClick={handleSignOut}
+              aria-label="Cerrar sesión"
+            >
+              <LogOut className="w-4 h-4" />
+            </button>
+          </div>
         </header>
 
         {/* Ambient gradient */}
