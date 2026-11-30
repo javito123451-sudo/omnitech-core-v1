@@ -20,6 +20,7 @@ import { processDueTemplates } from "../utils/recurringInvoiceScheduler";
 import { runAutopilotTick } from "../utils/autopilotScheduler";
 import { runDailyBackupJob } from "../utils/backupEngine";
 import { runFollowupTick } from "../outreach/followup/followupEngine";
+import { runInterviewReminderTick } from "../recruitment/interviewReminders";
 import { logger } from "../lib/logger";
 
 export const internalCronRouter: IRouter = Router();
@@ -86,6 +87,21 @@ internalCronRouter.post("/omniseller-followup", async (req, res) => {
     res.json({ ok: true, ...result });
   } catch (err) {
     logger.error({ err }, "[InternalCron] omniseller-followup falló");
+    res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
+  }
+});
+
+// Modo reclutamiento — recordatorio de entrevista. Lo llama el workflow
+// .github/workflows/recruitment-reminders.yml por la tarde: además de
+// enviar, despierta a Render free si está dormido. Convive con el tick
+// residente (startInterviewReminderScheduler) sin duplicar envíos.
+internalCronRouter.post("/recruitment-reminders", async (req, res) => {
+  if (!requireCronSecret(req, res)) return;
+  try {
+    const result = await runInterviewReminderTick();
+    res.json({ ok: true, ...result });
+  } catch (err) {
+    logger.error({ err }, "[InternalCron] recruitment-reminders falló");
     res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
   }
 });

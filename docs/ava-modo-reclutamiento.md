@@ -21,6 +21,16 @@ AVA atiende en el mismo número de WhatsApp y en el mismo bot de Telegram a dos 
 3. Agenda con `create_appointment` como **cita de invitado** (`client_id` null), con título "Entrevista ayudante montador", 30 min y el resumen del candidato en la descripción.
 4. Avisa a Paco con `register_candidate`: le manda el resumen por Telegram y deja una notificación en el panel. Si no hay hueco, deja al candidato en lista de espera.
 
+Una vez agendada, AVA no crea una segunda entrevista para el mismo candidato: si el modelo lo intenta, por ejemplo tras un "ok", el código lo bloquea y le devuelve la que ya existe. Si Meta o Telegram reenvían un mensaje, por ejemplo al despertar Render, se ignora el repetido.
+
+## Recordatorio por WhatsApp
+
+La tarde anterior a la entrevista, desde las 18:00 de Madrid, el candidato recibe un recordatorio con día, hora y lugar. Si no se le pudo recordar ayer, se le recuerda esa misma mañana con al menos 1 h de margen. No se recuerdan las entrevistas agendadas hace menos de 3 h.
+
+- Cada cita se marca de forma atómica (`appointments.reminder_sent_at`, migración `0020`), así que el recordatorio sale una sola vez.
+- Lo lanza un tick residente cada 15 minutos y, para cuando Render free está dormido, el workflow `.github/workflows/recruitment-reminders.yml` (18:35, 20:35 y 08:15 de Madrid), que llama a `/api/internal/cron/recruitment-reminders`.
+- Primero se intenta un mensaje normal. Si Meta lo rechaza porque han pasado más de 24 h desde el último mensaje del candidato, se usa la plantilla `WHATSAPP_TEMPLATE_INTERVIEW_REMINDER` (`{{1}}` nombre, `{{2}}` fecha y hora). Si tampoco se puede, Paco recibe un aviso por Telegram para escribirle él.
+
 En este modo no se crean clientes ni leads en el CRM, no se puntúa el lead y "vale/ok" no se toma como aceptación de un presupuesto.
 
 ## Configuración (Render)
@@ -29,6 +39,9 @@ En este modo no se crean clientes ni leads en el CRM, no se puntúa el lead y "v
 |---|---|---|
 | `RECRUITMENT_ADMIN_TELEGRAM_CHAT_ID` | Sí, para el aviso por Telegram | `chat_id` de Paco. Antes tiene que haber escrito `/start` al bot del workspace. |
 | `RECRUITMENT_ADMIN_TELEGRAM_BOT_TOKEN` | No | Token de un bot dedicado a los avisos (BotFather). Si no está, se usa el bot de Telegram del workspace y, si no hay, `TELEGRAM_BOT_TOKEN`. |
+| `RECRUITMENT_INTERVIEW_LOCATION` | No | Dirección de la entrevista. Si no está, AVA responde "Paco te confirma el sitio por aquí antes de la entrevista" y nunca se la inventa. |
+| `WHATSAPP_TEMPLATE_INTERVIEW_REMINDER` | No | Plantilla aprobada por Meta para el recordatorio fuera de la ventana de 24 h. |
+| `CRON_SECRET` | Para el workflow | Mismo valor en Render y en los secrets de GitHub (`CRON_SECRET`, `API_BASE_URL`). |
 | `RECRUITMENT_INTERVIEW_HOURS` | No | Horas de entrevista separadas por comas. Por defecto `10:00,11:00,12:00,17:00,18:00`. |
 
 El `chat_id` tiene que haber escrito `/start` al bot que envía el aviso (el dedicado, si se configura). La migración `0019_ava_conversation_state` se aplica en el deploy con `drizzle-kit migrate`.

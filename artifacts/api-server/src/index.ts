@@ -6,6 +6,7 @@ import { runStartupMigrations } from "./utils/startupMigrations";
 import { startAutopilotScheduler } from "./utils/autopilotScheduler";
 import { startFollowupScheduler } from "./outreach/followup/followupEngine";
 import { startRecurringInvoiceScheduler } from "./utils/recurringInvoiceScheduler";
+import { startInterviewReminderScheduler } from "./recruitment/interviewReminders";
 import { initAIE } from "./aie";
 
 const rawPort = process.env["PORT"];
@@ -44,6 +45,10 @@ app.listen(port, (err) => {
   // proceso), registro propio e independiente del de Autopilot — ver
   // cabecera de outreach/followup/followupEngine.ts.
   if (process.env["NODE_ENV"] !== "test") startFollowupScheduler();
+  // Modo reclutamiento — recordatorio de entrevista por WhatsApp. También se
+  // dispara desde fuera (/api/internal/cron/recruitment-reminders) para los
+  // ratos en que Render free está dormido; el reclamo atómico evita duplicados.
+  if (process.env["NODE_ENV"] !== "test") startInterviewReminderScheduler();
 
   // Auto-register Telegram webhooks for all configured orgs.
   // Priority: PUBLIC_URL (env override) > hardcoded production domain.

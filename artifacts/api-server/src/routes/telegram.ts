@@ -23,7 +23,7 @@ import { classifyIntent, intentToSkill, Intent, validateIntentParams } from "../
 import { getProviderSingleton } from "../ai/types";
 // Modo reclutamiento (candidatos a ayudante de montador) — convive con el
 // modo comercial en el mismo bot. Ver recruitment/recruitmentMode.ts.
-import { resolveConversationMode, buildRecruitmentSystemPrompt, type AvaMode } from "../recruitment/recruitmentMode";
+import { resolveConversationMode, buildRecruitmentSystemPrompt, guardRecruitmentToolCall, alreadyProcessedInbound, type AvaMode } from "../recruitment/recruitmentMode";
 
 // ── Two routers: one public (webhook), one authenticated ─────────────────────
 export const telegramWebhookRouter = Router(); // mounted before requireAuth
@@ -370,6 +370,15 @@ REGLA DE ALCANCE DE HERRAMIENTAS: En este canal SOLO tienes create_appointment, 
             content:      JSON.stringify({ error: "Herramienta no disponible en este canal." }),
           });
           continue;
+        }
+
+        // Reclutamiento: no permitir una segunda entrevista para el mismo candidato.
+        if (isRecruitment) {
+          const guarded = await guardRecruitmentToolCall(tName, orgId, String(chatId));
+          if (guarded) {
+            toolResponseMessages.push({ role: "tool", tool_call_id: tc.id, content: guarded });
+            continue;
+          }
         }
 
         const skillResult = await executeSkill(
@@ -938,6 +947,13 @@ async function processIncomingTelegramMessage(orgId: number, msg: TgMessage): Pr
   const senderName = [msg.from?.first_name, msg.from?.last_name].filter(Boolean).join(" ");
   const username   = msg.from?.username ? `@${msg.from.username}` : null;
   const trimmed    = text.toLowerCase();
+
+  // Telegram reintenta el webhook si tardamos (p. ej. al despertar Render):
+  // no procesar dos veces el mismo mensaje.
+  if (alreadyProcessedInbound(`tg:${orgId}:${chatId}:${msg.message_id}`)) {
+    console.log(`[TG] Mensaje duplicado ignorado chat=${chatId} msg=${msg.message_id}`);
+    return;
+  }
 
   // ── OmniSeller Fase 5 — PASO 11/12: rama ADITIVA y aislada. Si este chat
   // corresponde INEQUÍVOCAMENTE (mismo org — ya resuelto arriba por el

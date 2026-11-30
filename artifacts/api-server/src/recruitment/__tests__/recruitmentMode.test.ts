@@ -127,3 +127,73 @@ describe("formatCandidateSummary", () => {
     expect(text).not.toContain("Email:");
   });
 });
+
+// ── v2: lugar, recordatorio y anti-duplicados ───────────────────────────────
+import { isReminderDue, buildReminderText } from "../interviewReminders";
+import { alreadyProcessedInbound, LOCATION_FALLBACK_REPLY } from "../recruitmentMode";
+
+describe("lugar de la entrevista en el prompt", () => {
+  it("sin RECRUITMENT_INTERVIEW_LOCATION no inventa: usa la frase fija", () => {
+    delete process.env["RECRUITMENT_INTERVIEW_LOCATION"];
+    const p = buildRecruitmentSystemPrompt({ channelLabel: "WhatsApp", dateBlock: "" });
+    expect(p).toContain(LOCATION_FALLBACK_REPLY);
+    expect(p).toContain("Nunca inventes oficinas");
+  });
+  it("con la variable, da esa dirección", () => {
+    process.env["RECRUITMENT_INTERVIEW_LOCATION"] = "Calle Falsa 123, Madrid";
+    const p = buildRecruitmentSystemPrompt({ channelLabel: "WhatsApp", dateBlock: "" });
+    expect(p).toContain("Calle Falsa 123, Madrid");
+    delete process.env["RECRUITMENT_INTERVIEW_LOCATION"];
+  });
+  it("prohíbe volver a agendar tras confirmar", () => {
+    const p = buildRecruitmentSystemPrompt({ channelLabel: "WhatsApp", dateBlock: "" });
+    expect(p).toContain("NO vuelvas a llamar a create_appointment");
+  });
+});
+
+describe("isReminderDue", () => {
+  // Entrevista martes 1/12/2026 10:00 Madrid = 09:00 UTC.
+  const startTime = new Date("2026-12-01T09:00:00Z");
+  const createdAt = new Date("2026-11-30T12:18:00Z"); // lunes 13:18 Madrid
+
+  it("lunes 18:30 Madrid → sí (tarde anterior)", () => {
+    expect(isReminderDue({ startTime, createdAt }, new Date("2026-11-30T17:30:00Z"))).toBe(true);
+  });
+  it("lunes 15:00 Madrid → todavía no", () => {
+    expect(isReminderDue({ startTime, createdAt }, new Date("2026-11-30T14:00:00Z"))).toBe(false);
+  });
+  it("recién agendada (< 3 h) → no", () => {
+    expect(isReminderDue({ startTime, createdAt: new Date("2026-11-30T16:00:00Z") }, new Date("2026-11-30T17:30:00Z"))).toBe(false);
+  });
+  it("martes 08:15 si no se recordó ayer → sí; con menos de 1 h → no", () => {
+    expect(isReminderDue({ startTime, createdAt }, new Date("2026-12-01T07:15:00Z"))).toBe(true);
+    expect(isReminderDue({ startTime, createdAt }, new Date("2026-12-01T08:30:00Z"))).toBe(false);
+  });
+  it("agendada hoy para hoy → no (ya se confirmó en la conversación)", () => {
+    expect(isReminderDue({ startTime, createdAt: new Date("2026-12-01T06:00:00Z") }, new Date("2026-12-01T07:30:00Z"))).toBe(false);
+  });
+  it("entrevista dentro de 2 días → no", () => {
+    expect(isReminderDue({ startTime: new Date("2026-12-02T09:00:00Z"), createdAt }, new Date("2026-11-30T17:30:00Z"))).toBe(false);
+  });
+});
+
+describe("buildReminderText", () => {
+  it("nombre, fecha, hora y frase de lugar", () => {
+    delete process.env["RECRUITMENT_INTERVIEW_LOCATION"];
+    const t = buildReminderText("Javi Pérez", new Date("2026-12-01T09:00:00Z"));
+    expect(t).toContain("¡Hola, Javi!");
+    expect(t).toContain("martes, 1 de diciembre de 2026 a las 10:00");
+    expect(t).toContain(LOCATION_FALLBACK_REPLY);
+    expect(t).not.toMatch(/omnitech|ava\b/i);
+  });
+});
+
+describe("alreadyProcessedInbound", () => {
+  it("el mismo id solo pasa una vez; sin id nunca se bloquea", () => {
+    const key = `wa:test-${Math.random()}`;
+    expect(alreadyProcessedInbound(key)).toBe(false);
+    expect(alreadyProcessedInbound(key)).toBe(true);
+    expect(alreadyProcessedInbound(null)).toBe(false);
+    expect(alreadyProcessedInbound(undefined)).toBe(false);
+  });
+});

@@ -141,6 +141,13 @@
       "when": 1796026114044,
       "tag": "0019_ava_conversation_state",
       "breakpoints": true
+    },
+    {
+      "idx": 20,
+      "version": "7",
+      "when": 1796041299623,
+      "tag": "0020_appointments_reminder_sent_at",
+      "breakpoints": true
     }
   ]
 }

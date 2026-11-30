@@ -10,8 +10,8 @@
 //  precios: se presenta como "el equipo de montaje" de Paco.
 // ═══════════════════════════════════════════════════════════════════════════
 
-import { db, avaConversationStateTable } from "@workspace/db";
-import { and, eq, sql } from "drizzle-orm";
+import { db, avaConversationStateTable, appointmentsTable } from "@workspace/db";
+import { and, eq, gt, inArray, sql } from "drizzle-orm";
 
 export type AvaMode = "commercial" | "recruitment";
 export type AvaChannel = "whatsapp" | "telegram";
@@ -147,11 +147,79 @@ export async function mergeConversationData(
 // ── Prompt del modo reclutamiento ───────────────────────────────────────────
 export const RECRUITMENT_APPOINTMENT_TITLE = "Entrevista ayudante montador";
 
+/** Lugar de la entrevista (Render: RECRUITMENT_INTERVIEW_LOCATION). Null si no está configurado. */
+export function getInterviewLocation(): string | null {
+  const v = process.env["RECRUITMENT_INTERVIEW_LOCATION"]?.trim();
+  return v ? v : null;
+}
+
+export const LOCATION_FALLBACK_REPLY = "Paco te confirma el sitio por aquí antes de la entrevista";
+
+// ── Anti-duplicados ─────────────────────────────────────────────────────────
+/**
+ * Entrevista activa y futura de este candidato (anclada a su teléfono /
+ * chat_id), si la tiene. Se usa para que un "ok" después de confirmar no
+ * cree una segunda cita (pasó en la prueba real del 30/11).
+ */
+export async function findActiveInterview(orgId: number, guestIdentity: string) {
+  const [appt] = await db.select().from(appointmentsTable)
+    .where(and(
+      eq(appointmentsTable.orgId, orgId),
+      eq(appointmentsTable.guestPhone, guestIdentity),
+      eq(appointmentsTable.title, RECRUITMENT_APPOINTMENT_TITLE),
+      inArray(appointmentsTable.status, ["pending", "confirmed"]),
+      gt(appointmentsTable.startTime, new Date()),
+    ))
+    .orderBy(appointmentsTable.startTime)
+    .limit(1);
+  return appt ?? null;
+}
+
+/**
+ * Guardia del tool loop en modo reclutamiento: si el modelo intenta crear
+ * otra entrevista teniendo ya una, NO se ejecuta y se le devuelve la que ya
+ * existe. Devuelve null cuando la llamada puede seguir su curso normal.
+ */
+export async function guardRecruitmentToolCall(
+  toolName: string,
+  orgId: number,
+  guestIdentity: string,
+): Promise<string | null> {
+  if (toolName !== "create_appointment") return null;
+  const existing = await findActiveInterview(orgId, guestIdentity);
+  if (!existing) return null;
+  console.log(`[AVA Reclutamiento] create_appointment bloqueado — ${guestIdentity} ya tiene la entrevista #${existing.id}`);
+  return JSON.stringify({
+    success: true,
+    alreadyBooked: true,
+    appointmentId: existing.id,
+    message: "El candidato YA tiene su entrevista agendada (esta misma). NO crees otra ni vuelvas a llamar a register_candidate. Si solo ha dicho ok/gracias, responde breve. Si quiere cambiarla, usa reschedule_appointment.",
+  });
+}
+
+/**
+ * Meta reenvía el mismo mensaje si el servidor tarda en contestar (p. ej. al
+ * despertar en Render free) y se procesaba dos veces. Recordamos los IDs de
+ * mensaje vistos en la última hora. Devuelve true si ya se había visto.
+ */
+const seenInbound = new Map<string, number>();
+const SEEN_TTL_MS = 60 * 60 * 1000;
+export function alreadyProcessedInbound(key: string | null | undefined, now = Date.now()): boolean {
+  if (!key) return false;
+  for (const [k, t] of seenInbound) {
+    if (now - t > SEEN_TTL_MS) seenInbound.delete(k); else break;
+  }
+  if (seenInbound.has(key)) return true;
+  seenInbound.set(key, now);
+  return false;
+}
+
 export function buildRecruitmentSystemPrompt(params: {
   channelLabel: "WhatsApp" | "Telegram";
   dateBlock: string;
 }): string {
   const { channelLabel, dateBlock } = params;
+  const location = getInterviewLocation();
   return `Eres parte del equipo de montaje de Paco, una empresa de montaje de cocinas y carpintería en Madrid. Atiendes por ${channelLabel} a personas interesadas en el puesto de AYUDANTE DE MONTAJE DE COCINAS Y CARPINTERÍA.
 
 IDENTIDAD (OBLIGATORIO):
@@ -179,6 +247,7 @@ INFORMACIÓN DEL PUESTO (dala solo si te preguntan):
 - Se ofrece: trabajo estable con continuidad, formación en el oficio, buen ambiente y pago puntual.
 - NO hacemos carga y descarga de material; no es parte del puesto.
 - Sueldo, contrato, horario exacto de entrada o cualquier condición económica: NUNCA lo inventes. Responde exactamente: "Eso lo vemos en la entrevista con Paco".
+- Lugar de la entrevista: ${location ? `"${location}"` : `NO lo sabes. Responde exactamente: "${LOCATION_FALLBACK_REPLY}"`}. Nunca inventes oficinas, direcciones ni sitios.
 - Cualquier otra cosa que no esté aquí: no la inventes; di que lo hablará con Paco en la entrevista.
 
 ENTREVISTA (cuando tengas los 6 datos):
@@ -193,6 +262,8 @@ ENTREVISTA (cuando tengas los 6 datos):
    Solo confirma la entrevista si create_appointment devuelve success:true.
 4. Justo después llama a register_candidate con todos sus datos, status "entrevista_agendada" y el appointment_id que devolvió create_appointment.
 5. Si no hay huecos, ninguno le va bien, o prefiere que le escribáis más adelante: llama a register_candidate con status "lista_espera" y responde: "Te dejo en la lista de espera y te escribimos en unos días".
+
+UNA VEZ AGENDADA: el candidato ya tiene su entrevista. NO vuelvas a llamar a create_appointment ni a register_candidate. Si responde "ok", "vale", "gracias"… contesta breve y cercano, sin repetir toda la confirmación.
 
 Si quiere cambiar o anular su entrevista: usa reschedule_appointment / cancel_appointment (y get_appointments si pregunta cuándo era).
 Si pide algo que no puedes resolver: llama a escalate_to_human y dile que Paco le escribirá.
