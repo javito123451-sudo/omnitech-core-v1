@@ -28,9 +28,10 @@ En este modo no se crean clientes ni leads en el CRM, no se puntúa el lead y "v
 | Variable | Obligatoria | Qué es |
 |---|---|---|
 | `RECRUITMENT_ADMIN_TELEGRAM_CHAT_ID` | Sí, para el aviso por Telegram | `chat_id` de Paco. Antes tiene que haber escrito `/start` al bot del workspace. |
+| `RECRUITMENT_ADMIN_TELEGRAM_BOT_TOKEN` | No | Token de un bot dedicado a los avisos (BotFather). Si no está, se usa el bot de Telegram del workspace y, si no hay, `TELEGRAM_BOT_TOKEN`. |
 | `RECRUITMENT_INTERVIEW_HOURS` | No | Horas de entrevista separadas por comas. Por defecto `10:00,11:00,12:00,17:00,18:00`. |
 
-El aviso usa el token del bot de Telegram del workspace y, si no lo hay, `TELEGRAM_BOT_TOKEN`. La migración `0019_ava_conversation_state` se aplica en el deploy con `drizzle-kit migrate`.
+El `chat_id` tiene que haber escrito `/start` al bot que envía el aviso (el dedicado, si se configura). La migración `0019_ava_conversation_state` se aplica en el deploy con `drizzle-kit migrate`.
 
 ## Tests
 
