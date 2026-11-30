@@ -48,6 +48,7 @@ import { outreachFollowupRouter } from "./outreachFollowup";
 import { outreachBookingsRouter } from "./outreachBookings";
 import { tallerRouter } from "./taller";
 import { trabajosRouter } from "./trabajos";
+import { notificationsRouter } from "./notifications";
 import { aceRouter } from "./ace";
 import { avaCoreRouter } from "./ava-core";
 import { agentsRouter } from "./agents";
@@ -110,6 +111,7 @@ router.use("/organizations", organizationsRouter);
 router.use("/clients",       clientsRouter);
 router.use("/appointments",  appointmentsRouter);
 router.use("/messages",      messagesRouter);
+router.use("/notifications", notificationsRouter);
 router.get("/conversations", conversationsHandler);
 router.use("/stats",         requireModule("analytics"), statsRouter);
 

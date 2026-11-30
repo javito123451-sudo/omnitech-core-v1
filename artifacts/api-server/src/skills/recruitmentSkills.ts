@@ -301,7 +301,9 @@ async function registerCandidate(
   await notifyDashboard(orgId, "Nuevo candidato — Ayudante de montador", summary)
     .catch((err) => console.error("[Recruitment] Notificación de panel fallida:", err));
 
-  if (channel && identity) {
+  // Solo se marca como avisado si Telegram lo aceptó: si falló (bot sin
+  // /start, chat_id mal…), la próxima llamada vuelve a intentarlo.
+  if (channel && identity && telegram.sent) {
     await mergeConversationData(orgId, channel, identity, {
       notifiedKey: notifyKey,
       notifiedAt: new Date().toISOString(),
