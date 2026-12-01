@@ -23,6 +23,7 @@ import { classifyIntent, intentToSkill, Intent, validateIntentParams } from "../
 import { getProviderSingleton } from "../ai/types";
 // Modo reclutamiento (candidatos a ayudante de montador) — convive con el
 // modo comercial en el mismo bot. Ver recruitment/recruitmentMode.ts.
+import { isAdminChat, handleAdminMessage } from "../recruitment/adminAssistant";
 import { resolveConversationMode, buildRecruitmentSystemPrompt, guardRecruitmentToolCall, alreadyProcessedInbound, type AvaMode } from "../recruitment/recruitmentMode";
 
 // ── Two routers: one public (webhook), one authenticated ─────────────────────
@@ -952,6 +953,19 @@ async function processIncomingTelegramMessage(orgId: number, msg: TgMessage): Pr
   // no procesar dos veces el mismo mensaje.
   if (alreadyProcessedInbound(`tg:${orgId}:${chatId}:${msg.message_id}`)) {
     console.log(`[TG] Mensaje duplicado ignorado chat=${chatId} msg=${msg.message_id}`);
+    return;
+  }
+
+  // ── Modo "Paco": si escribe el propio Paco (su chat_id de avisos), AVA es
+  // su asistente — agenda de entrevistas completa y ordenada — y no el bot
+  // público de clientes (que solo enseña las citas de quien escribe).
+  if (isAdminChat(chatId)) {
+    console.log(`[AVA Paco] Mensaje del administrador chat=${chatId}: "${text.slice(0, 60)}"`);
+    const adminToken = await getTelegramToken(orgId);
+    if (adminToken) {
+      const reply = await handleAdminMessage(orgId, text);
+      await tgSend(adminToken, chatId, reply);
+    }
     return;
   }
 
