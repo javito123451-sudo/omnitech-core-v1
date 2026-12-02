@@ -64,7 +64,9 @@ export function detectCommercialExit(text: string): boolean {
 // "comercial" a secas lo dice también un cliente ("que me llame un
 // comercial"), así que solo cuenta con contexto de empleo.
 const SALES_WORD_RE = /\b(comercial(es)?|vendedor(es|a|as)?|ventas)\b/;
-const SALES_JOB_RE  = /\b(anuncio|oferta|puesto|trabajo|trabajar|empleo|vacante|curro|candidat\w*|incorpor\w*|busc\w*|interesad[oa]|me interesa)\b/;
+// Con plurales: un candidato real escribió "vengo por en anuncios de comercial
+// de milanuncios" y, al no casar "anuncios", AVA le trató como montador.
+const SALES_JOB_RE  = /\b(anuncios?|ofertas?|puestos?|trabajos?|trabajar|empleos?|vacantes?|curro|milanuncios|candidat\w*|incorpor\w*|busc\w*|interesad[oa]s?|me interesa)\b/;
 const CUSTOMER_ASKS_SALES_RE = /\b(hablar|habla|contactar|llame|llamar|atienda|pasame|pasar) (con )?(un|el|vuestro|algun|al) (comercial|vendedor)\b/;
 
 export function detectSalesRecruitmentIntent(text: string): boolean {

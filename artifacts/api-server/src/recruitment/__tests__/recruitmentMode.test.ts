@@ -208,6 +208,8 @@ describe("puesto de comercial", () => {
     "Busco trabajo de vendedor",
     "Hola, vi la oferta de comerciales en Milanuncios",
     "Soy comercial y estoy interesado en el trabajo",
+    "Hola buenas tardes vengo por en anuncios de comercial de  milanuncios", // mensaje real 02/12
+    "Vi vuestras ofertas de comerciales",
   ])("detecta candidato a comercial: %s", (msg) => {
     expect(detectSalesRecruitmentIntent(msg)).toBe(true);
     expect(decideConversation({ mode: null, role: null }, msg)).toEqual({ mode: "recruitment", role: "comercial" });
