@@ -197,3 +197,63 @@ describe("alreadyProcessedInbound", () => {
     expect(alreadyProcessedInbound(undefined)).toBe(false);
   });
 });
+
+// ── Puesto de comercial ─────────────────────────────────────────────────────
+import { detectSalesRecruitmentIntent, decideConversation, buildSalesRecruitmentPrompt } from "../recruitmentMode";
+
+describe("puesto de comercial", () => {
+  it.each([
+    "Hola, vengo por el anuncio de comercial",
+    "Me interesa el puesto de comercial",
+    "Busco trabajo de vendedor",
+    "Hola, vi la oferta de comerciales en Milanuncios",
+    "Soy comercial y estoy interesado en el trabajo",
+  ])("detecta candidato a comercial: %s", (msg) => {
+    expect(detectSalesRecruitmentIntent(msg)).toBe(true);
+    expect(decideConversation({ mode: null, role: null }, msg)).toEqual({ mode: "recruitment", role: "comercial" });
+  });
+
+  it.each([
+    "Quiero hablar con un comercial",
+    "¿Me puede llamar un comercial?",
+    "Quiero información de AVA para mi clínica",
+    "Mis ventas han bajado, ¿AVA me ayuda?",
+  ])("un cliente NO se confunde con candidato: %s", (msg) => {
+    expect(decideConversation({ mode: null, role: null }, msg).mode).toBe("commercial");
+  });
+
+  it("el candidato a comercial puede preguntar por el software sin salir del modo", () => {
+    const st = { mode: "recruitment" as const, role: "comercial" as const };
+    for (const msg of ["¿Qué software vendéis?", "¿Es con inteligencia artificial?", "¿A qué empresas se vende?", "vale"]) {
+      expect(decideConversation(st, msg)).toEqual({ mode: "recruitment", role: "comercial" });
+    }
+  });
+
+  it("sale si pregunta por AVA para SU negocio", () => {
+    expect(decideConversation({ mode: "recruitment", role: "comercial" }, "¿Cuánto cuesta para mi negocio?").mode).toBe("commercial");
+  });
+
+  it("el montador no se convierte en comercial por decir 'vale'", () => {
+    expect(decideConversation({ mode: "recruitment", role: "montador" }, "vale").role).toBe("montador");
+  });
+
+  it("prompt del comercial: comisiones nunca inventadas y título propio", () => {
+    const p = buildSalesRecruitmentPrompt({ channelLabel: "WhatsApp", dateBlock: "" });
+    expect(p).toContain("puesto de COMERCIAL");
+    expect(p).toContain("Eso lo vemos en la entrevista con Paco");
+    expect(p).toContain("Entrevista comercial");
+    expect(p).toContain('role = "comercial"');
+  });
+
+  it("resumen y recordatorio del comercial", () => {
+    const t = formatCandidateSummary({
+      role: "comercial", name: "Laura", contact: "+34600111222", channelLabel: "WhatsApp", zone: "Chamberí",
+      experience: "3 años en telefonía", salesType: "puerta fría", vehicle: "sí", powerTools: null, drivingLicense: null,
+      availability: "completa", email: null, status: "lista_espera", appointmentLabel: null,
+    });
+    expect(t).toContain("💼 Nuevo candidato — Comercial");
+    expect(t).toContain("Tipo de venta: puerta fría");
+    expect(t).not.toContain("Herramienta eléctrica");
+    expect(buildReminderText("Laura", new Date("2026-12-03T09:00:00Z"), "comercial")).toContain("comercial de OmniTech Core");
+  });
+});

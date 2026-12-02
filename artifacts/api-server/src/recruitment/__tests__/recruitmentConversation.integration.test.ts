@@ -63,6 +63,24 @@ function scriptedReply(messages: Msg[]) {
   const isRecruitment = system.includes("equipo de montaje");
   const last = messages[messages.length - 1]!;
 
+  if (system.includes("puesto de COMERCIAL")) {
+    const lastText = String(last.content).toLowerCase();
+    if (last.role === "tool") {
+      const tool = lastToolCallName(messages);
+      const result = lastToolResult(messages);
+      if (tool === "get_interview_slots") { OFFERED["sales"] = findSlots(messages); return say(`Te propongo ${OFFERED["sales"]![0]!.label}.`); }
+      if (tool === "create_appointment") return call("register_candidate", { role: "comercial", name: "Laura", zone: "Chamberí", experience: "3 años en telefonía", sales_type: "puerta fría", availability: "completa", vehicle: "sí", status: "entrevista_agendada", appointment_id: result["appointmentId"] });
+      return say("¡Hecho! Paco te espera en la entrevista.");
+    }
+    if (lastText.includes("software")) return say("Vendemos AVA, un asistente con IA para negocios. ¿Cuál es tu experiencia en ventas?");
+    if (lastText.includes("listo")) return call("get_interview_slots", {});
+    if (lastText.includes("primero")) {
+      const slot = OFFERED["sales"]![0]!;
+      return call("create_appointment", { guest_name: "Laura", title: "Entrevista comercial", type: "interview", duration_minutes: 30, date: slot.date, start_time: slot.start_time, description: "Chamberí · telefonía · puerta fría" });
+    }
+    return say("¡Gracias por tu interés en el puesto de comercial! ¿Cómo te llamas?");
+  }
+
   if (!isRecruitment) {
     return say("¡Hola! Te cuento cómo podemos ayudar a tu negocio. ¿Qué tipo de negocio tienes?");
   }
@@ -359,5 +377,31 @@ describe.skipIf(!hasRealDb)("AVA modo reclutamiento — conversaciones completas
     const history = await db.select().from(messagesTable)
       .where(and(eq(messagesTable.orgId, orgId), eq(messagesTable.externalId, waPhone), eq(messagesTable.direction, "outbound")));
     expect(history.some((h) => h.content.includes("Te recordamos tu entrevista"))).toBe(true);
+  });
+
+  it("WhatsApp: candidato a COMERCIAL — prompt propio, pregunta por el software sin salir, entrevista y aviso", async () => {
+    const salesPhone = `3462${tag.slice(-7)}`;
+    const before = tgToAdmin().length;
+    llm.calls.length = 0;
+    const script = ["Hola, vengo por el anuncio de comercial", "¿Qué software vendéis?", "Ya está, listo", "El primero"];
+    for (const [i, text] of script.entries()) {
+      await processIncomingWhatsAppMessageForTests({ fromPhone: salesPhone, text, waMessageId: `wamid.${tag}.sales.${i}`, contactName: "Laura", phoneNumberId });
+    }
+    for (const c of llm.calls) {
+      expect(c.system).toContain("puesto de COMERCIAL");
+      expect(c.tools).toContain("register_candidate");
+    }
+    const [appt] = await db.select().from(appointmentsTable)
+      .where(and(eq(appointmentsTable.orgId, orgId), eq(appointmentsTable.guestPhone, salesPhone)));
+    expect(appt!.title).toBe("Entrevista comercial");
+    expect(appt!.clientId).toBeNull();
+    const admin = tgToAdmin().slice(before);
+    expect(admin).toHaveLength(1);
+    expect(admin[0]).toContain("💼 Nuevo candidato — Comercial");
+    expect(admin[0]).toContain("Tipo de venta: puerta fría");
+    const [state] = await db.select().from(avaConversationStateTable)
+      .where(and(eq(avaConversationStateTable.orgId, orgId), eq(avaConversationStateTable.externalId, salesPhone)));
+    expect(state!.mode).toBe("recruitment");
+    expect(state!.data["role"]).toBe("comercial");
   });
 });

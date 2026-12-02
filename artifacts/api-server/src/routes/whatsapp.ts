@@ -43,7 +43,7 @@ import { processOutreachEvent } from "../outreach/webhooks/eventProcessor";
 import { correlateInboundContact } from "../outreach/webhooks/inboundCorrelation";
 // Modo reclutamiento (candidatos a ayudante de montador) — convive con el
 // modo comercial en el mismo número. Ver recruitment/recruitmentMode.ts.
-import { resolveConversationMode, buildRecruitmentSystemPrompt, guardRecruitmentToolCall, alreadyProcessedInbound, type AvaMode } from "../recruitment/recruitmentMode";
+import { resolveConversation, buildRecruitmentSystemPrompt, type RecruitmentRole, guardRecruitmentToolCall, alreadyProcessedInbound, type AvaMode } from "../recruitment/recruitmentMode";
 
 export const whatsappRouter = Router();
 export const whatsappWebhookRouter = Router();
@@ -165,6 +165,7 @@ async function generateWhatsAppAIReply(params: {
   // "recruitment" → prompt y catálogo de reclutamiento; por defecto el
   // comportamiento comercial de siempre.
   mode?:        AvaMode;
+  role?:        RecruitmentRole | null;
   contactName?: string;
 }): Promise<string | null> {
   const apiKey = process.env["OPENAI_API_KEY"];
@@ -253,7 +254,7 @@ async function generateWhatsAppAIReply(params: {
   // negocio ni ficha CRM — ese contexto es de OmniTech y no debe filtrarse
   // a un candidato.
   const systemPrompt = isRecruitment
-    ? buildRecruitmentSystemPrompt({ channelLabel: "WhatsApp", dateBlock })
+    ? buildRecruitmentSystemPrompt({ channelLabel: "WhatsApp", dateBlock, role: params.role ?? null })
     : `Eres el asistente comercial inteligente de *${orgName}* en WhatsApp Business. Actúas como comercial consultivo senior.
 
 MISIÓN: Convertir cada conversación en una oportunidad de negocio real.
@@ -661,7 +662,8 @@ async function processIncomingMessage(payload: {
   }
 
   // ── Modo de la conversación (comercial / reclutamiento), por external_id ──
-  const convMode = await resolveConversationMode({ orgId, channel: "whatsapp", externalId: fromPhone, text });
+  const conv = await resolveConversation({ orgId, channel: "whatsapp", externalId: fromPhone, text });
+  const convMode = conv.mode;
   const isRecruitment = convMode === "recruitment";
 
   // ── Phase 3: Lead Intelligence — solo si existe cliente CRM vinculado ──────
@@ -890,6 +892,7 @@ async function processIncomingMessage(payload: {
     client,
     excludeMsgId: savedInboundId,
     mode:         convMode,
+    role:         conv.role,
     contactName,
   });
 
