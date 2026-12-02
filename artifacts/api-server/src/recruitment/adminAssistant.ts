@@ -14,7 +14,7 @@
 import { db, appointmentsTable } from "@workspace/db";
 import { and, asc, eq, gte, inArray, lt } from "drizzle-orm";
 import { getProviderSingleton, type Message, type ToolDefinition } from "../ai/types";
-import { RECRUITMENT_APPOINTMENT_TITLE } from "./recruitmentMode";
+import { INTERVIEW_TITLES, roleFromTitle } from "./recruitmentMode";
 
 export function isAdminChat(chatId: number | string): boolean {
   const admin = process.env["RECRUITMENT_ADMIN_TELEGRAM_CHAT_ID"]?.trim();
@@ -56,7 +56,7 @@ export async function listInterviews(orgId: number, scope: Scope, now = new Date
 
   const conds = [
     eq(appointmentsTable.orgId, orgId),
-    eq(appointmentsTable.title, RECRUITMENT_APPOINTMENT_TITLE),
+    inArray(appointmentsTable.title, INTERVIEW_TITLES),
     inArray(appointmentsTable.status, ["pending", "confirmed"]),
     gte(appointmentsTable.startTime, from),
   ];
@@ -66,7 +66,7 @@ export async function listInterviews(orgId: number, scope: Scope, now = new Date
 }
 
 export function formatInterviewList(rows: Array<{
-  id: number; startTime: Date; guestName: string | null; guestPhone: string | null; description: string | null;
+  id: number; startTime: Date; guestName: string | null; guestPhone: string | null; description: string | null; title?: string | null;
 }>, scope: Scope): string {
   const label = { proximas: "Próximas entrevistas", hoy: "Entrevistas de hoy", manana: "Entrevistas de mañana", semana: "Entrevistas de los próximos 7 días" }[scope];
   if (rows.length === 0) return `${label}: no hay ninguna. 🗓️`;
@@ -74,7 +74,7 @@ export function formatInterviewList(rows: Array<{
     const p = madridParts(r.startTime);
     const phone = r.guestPhone && /^\d{9,15}$/.test(r.guestPhone) ? `+${r.guestPhone}` : (r.guestPhone ?? "—");
     return [
-      `${i + 1}. ${p.weekday} ${p.day}/${p.month} · ${p.time} — ${r.guestName ?? "Sin nombre"} (#${r.id})`,
+      `${i + 1}. ${p.weekday} ${p.day}/${p.month} · ${p.time} — ${r.guestName ?? "Sin nombre"} · ${roleFromTitle(r.title) === "comercial" ? "💼 Comercial" : "🧰 Montador"} (#${r.id})`,
       `   📞 ${phone}`,
       ...(r.description ? [`   ${r.description}`] : []),
     ].join("\n");
@@ -88,7 +88,7 @@ async function cancelInterview(orgId: number, id: number): Promise<string> {
     .where(and(
       eq(appointmentsTable.id, id),
       eq(appointmentsTable.orgId, orgId),
-      eq(appointmentsTable.title, RECRUITMENT_APPOINTMENT_TITLE),
+      inArray(appointmentsTable.title, INTERVIEW_TITLES),
     ))
     .returning({ id: appointmentsTable.id, guestName: appointmentsTable.guestName, startTime: appointmentsTable.startTime });
   if (!row) return JSON.stringify({ success: false, error: `No existe la entrevista #${id}.` });
@@ -101,7 +101,7 @@ const TOOLS: ToolDefinition[] = [
     type: "function",
     function: {
       name: "list_interviews",
-      description: "Lista las entrevistas de candidatos a ayudante de montador, ordenadas de la más próxima a la más lejana.",
+      description: "Lista las entrevistas de candidatos (montador y comercial), ordenadas de la más próxima a la más lejana.",
       parameters: {
         type: "object",
         properties: {
@@ -120,7 +120,7 @@ const TOOLS: ToolDefinition[] = [
   },
 ] as ToolDefinition[];
 
-const SYSTEM = `Eres AVA hablando con Paco, tu jefe, por Telegram. Él gestiona las entrevistas de candidatos a ayudante de montador de cocinas.
+const SYSTEM = `Eres AVA hablando con Paco, tu jefe, por Telegram. Él gestiona las entrevistas de candidatos a ayudante de montador de cocinas y a comercial de OmniTech Core.
 - Si pide ver, ordenar o repasar sus citas/entrevistas/agenda, llama a list_interviews (scope según lo que pida; por defecto "proximas") y devuelve la lista TAL CUAL te la da la herramienta, sin resumirla ni reordenarla.
 - Si pide anular una entrevista, llama a cancel_interview con su número y confirma.
 - Para cualquier otra cosa, contesta breve y útil, en español y tuteando.`;

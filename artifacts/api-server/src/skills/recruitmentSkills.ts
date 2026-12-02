@@ -15,7 +15,7 @@ import { and, asc, eq, gte, inArray, lt, sql } from "drizzle-orm";
 import type { SkillContext, SkillDefinition } from "./types";
 import { madridLocalToUTC, apptDateDisplay, apptTimeDisplay } from "../utils/timezone";
 import { decryptCredentials } from "../utils/integrationCreds";
-import { getConversationState, mergeConversationData, findActiveInterview, type AvaChannel } from "../recruitment/recruitmentMode";
+import { getConversationState, mergeConversationData, findActiveInterview, type AvaChannel, type RecruitmentRole } from "../recruitment/recruitmentMode";
 
 // ── Configuración de entrevistas ────────────────────────────────────────────
 const DEFAULT_INTERVIEW_HOURS = ["10:00", "11:00", "12:00", "17:00", "18:00"];
@@ -188,6 +188,9 @@ function str(v: unknown): string | null {
 }
 
 export function formatCandidateSummary(c: {
+  role?: RecruitmentRole;
+  salesType?: string | null;
+  vehicle?: string | null;
   name: string;
   contact: string;
   channelLabel: string;
@@ -203,16 +206,26 @@ export function formatCandidateSummary(c: {
   const estado = c.status === "entrevista_agendada"
     ? `✅ Entrevista agendada${c.appointmentLabel ? ` — ${c.appointmentLabel}` : ""}`
     : "⏳ Lista de espera";
+  const roleLines = c.role === "comercial"
+    ? [
+        `Experiencia en ventas: ${c.experience ?? "—"}`,
+        `Tipo de venta: ${c.salesType ?? "—"}`,
+        `Disponibilidad: ${c.availability ?? "—"}`,
+        `Vehículo propio: ${c.vehicle ?? "—"}`,
+      ]
+    : [
+        `Experiencia: ${c.experience ?? "—"}`,
+        `Herramienta eléctrica: ${c.powerTools ?? "—"}`,
+        `Carnet B: ${c.drivingLicense ?? "—"}`,
+        `Disponibilidad: ${c.availability ?? "—"}`,
+      ];
   return [
-    "🧰 Nuevo candidato — Ayudante de montador",
+    c.role === "comercial" ? "💼 Nuevo candidato — Comercial" : "🧰 Nuevo candidato — Ayudante de montador",
     "",
     `Nombre: ${c.name}`,
     `Contacto: ${c.contact} (${c.channelLabel})`,
     `Zona: ${c.zone ?? "—"}`,
-    `Experiencia: ${c.experience ?? "—"}`,
-    `Herramienta eléctrica: ${c.powerTools ?? "—"}`,
-    `Carnet B: ${c.drivingLicense ?? "—"}`,
-    `Disponibilidad: ${c.availability ?? "—"}`,
+    ...roleLines,
     ...(c.email ? [`Email: ${c.email}`] : []),
     "",
     `Estado: ${estado}`,
@@ -263,7 +276,17 @@ async function registerCandidate(
     }
   }
 
+  // Puesto: el que indique el modelo o, si no, el guardado en la conversación.
+  let role: RecruitmentRole = str(params["role"]) === "comercial" ? "comercial" : "montador";
+  if (!str(params["role"]) && channel && identity) {
+    const st = await getConversationState(orgId, channel, identity);
+    if (st?.data?.["role"] === "comercial") role = "comercial";
+  }
+
   const candidate = {
+    role,
+    salesType:      str(params["sales_type"]),
+    vehicle:        str(params["vehicle"]),
     name,
     zone:           str(params["zone"]),
     experience:     str(params["experience"]),
@@ -298,7 +321,7 @@ async function registerCandidate(
 
   const telegram = await sendAdminTelegram(orgId, summary);
   if (!telegram.sent) console.warn(`[Recruitment] Aviso por Telegram no enviado: ${telegram.reason}`);
-  await notifyDashboard(orgId, "Nuevo candidato — Ayudante de montador", summary)
+  await notifyDashboard(orgId, role === "comercial" ? "Nuevo candidato — Comercial" : "Nuevo candidato — Ayudante de montador", summary)
     .catch((err) => console.error("[Recruitment] Notificación de panel fallida:", err));
 
   // Solo se marca como avisado si Telegram lo aceptó: si falló (bot sin
@@ -337,8 +360,9 @@ export const getInterviewSlotsSkill: SkillDefinition = {
 export const registerCandidateSkill: SkillDefinition = {
   id: "register_candidate",
   name: "Registrar candidato",
-  description: "Guarda la ficha de un candidato a ayudante de montador (sin crear cliente en el CRM) y avisa a Paco por Telegram. Llamar al cerrar al candidato: con entrevista agendada o en lista de espera.",
+  description: "Guarda la ficha de un candidato (ayudante de montador o comercial) sin crear cliente en el CRM y avisa a Paco por Telegram. Llamar al cerrar al candidato: con entrevista agendada o en lista de espera.",
   params: [
+    { name: "role",            type: "string", description: "Puesto: montador | comercial" },
     { name: "name",            type: "string", description: "Nombre del candidato", required: true },
     { name: "status",          type: "string", description: "entrevista_agendada | lista_espera", required: true },
     { name: "zone",            type: "string", description: "Zona donde vive" },
@@ -346,6 +370,8 @@ export const registerCandidateSkill: SkillDefinition = {
     { name: "power_tools",     type: "string", description: "Manejo de herramienta eléctrica (taladro, atornillador, caladora, ingletadora)" },
     { name: "driving_license", type: "string", description: "Carnet de conducir B: sí/no" },
     { name: "availability",    type: "string", description: "Disponibilidad e incorporación" },
+    { name: "sales_type",      type: "string", description: "Solo comercial: tipo de venta que ha hecho" },
+    { name: "vehicle",         type: "string", description: "Solo comercial: vehículo propio sí/no" },
     { name: "email",           type: "string", description: "Email, solo si lo dio" },
     { name: "appointment_id",  type: "number", description: "ID devuelto por create_appointment, si se agendó entrevista" },
   ],

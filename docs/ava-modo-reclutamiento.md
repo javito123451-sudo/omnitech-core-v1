@@ -1,4 +1,4 @@
-# AVA — Modo reclutamiento (ayudante de montador)
+# AVA — Modo reclutamiento (ayudante de montador y comercial)
 
 AVA atiende en el mismo número de WhatsApp y en el mismo bot de Telegram a dos públicos:
 
@@ -51,3 +51,17 @@ El `chat_id` tiene que haber escrito `/start` al bot que envía el aviso (el ded
 - `recruitment/__tests__/recruitmentMode.test.ts`: detección, cambio de modo, huecos y resumen.
 - `skills/__tests__/channelFilter.test.ts`: aislamiento del catálogo `recruitment`.
 - `recruitment/__tests__/recruitmentConversation.integration.test.ts`: conversación completa por WhatsApp y por Telegram contra un Postgres real.
+
+## Puesto de comercial
+
+El modo reclutamiento tiene dos puestos, guardados en `ava_conversation_state.data.role`:
+
+| | Montador | Comercial |
+|---|---|---|
+| Entra con | montador, ayudante, carpintería, Milanuncios… | "comercial", "vendedor" o "ventas" **con contexto de empleo** (anuncio, puesto, trabajo, oferta…). "Quiero hablar con un comercial" sigue siendo un cliente. |
+| Se presenta como | el equipo de montaje (sin mencionar OmniTech) | el equipo de OmniTech Core (puede explicar qué es AVA, porque es lo que venderá) |
+| Preguntas | nombre, zona, experiencia, herramienta eléctrica, carnet B, disponibilidad | nombre, zona, experiencia en ventas, tipo de venta, disponibilidad, vehículo |
+| Sale del modo si | pregunta por el software o los precios para su negocio | pregunta por AVA para **su** negocio (hablar de software no le saca) |
+| Cita | "Entrevista ayudante montador" | "Entrevista comercial" |
+
+Comisiones y condiciones económicas: AVA nunca las da y responde "Eso lo vemos en la entrevista con Paco". Los avisos a Telegram (💼 / 🧰), los recordatorios y la agenda de Paco funcionan igual para los dos puestos.

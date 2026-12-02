@@ -14,6 +14,8 @@ import { db, avaConversationStateTable, appointmentsTable } from "@workspace/db"
 import { and, eq, gt, inArray, sql } from "drizzle-orm";
 
 export type AvaMode = "commercial" | "recruitment";
+/** Puesto al que se presenta el candidato dentro del modo reclutamiento. */
+export type RecruitmentRole = "montador" | "comercial";
 export type AvaChannel = "whatsapp" | "telegram";
 
 // Minúsculas y sin tildes, para que "carpintería", "Carpinteria" o
@@ -26,6 +28,9 @@ export function normalizeForMatch(text: string): string {
 // Palabras que por sí solas ya indican que la persona viene por el puesto.
 const STRONG_RECRUITMENT_RE =
   /\b(montador(es|a|as)?|ayudante(s)?|milanuncios|oferta(s)? de (trabajo|empleo)|carpinter(ia|o|os|a|as)|entrevista de trabajo|busco (trabajo|empleo|curro)|buscais (gente|ayudante|personal))\b/;
+
+// Inequívocas del puesto de montador (para cambiar de puesto dentro del modo).
+const STRONG_MONTADOR_RE = /\b(montador(es|a|as)?|ayudante(s)?|carpinter(ia|o|os|a|as))\b/;
 
 // Palabras ambiguas: "anuncio" también lo dice quien viene de un anuncio de
 // AVA en Facebook, "entrevista" o "puesto" pueden salir en otra charla, y
@@ -55,16 +60,58 @@ export function detectCommercialExit(text: string): boolean {
   return SOFTWARE_RE.test(t) && BUSINESS_RE.test(t);
 }
 
-// Decisión pura (sin BD) — separada para poder testearla.
-export function decideMode(storedMode: AvaMode | null, text: string): AvaMode {
-  const current: AvaMode = storedMode ?? "commercial";
+// ── Puesto de comercial (vendedores de OmniTech Core) ───────────────────────
+// "comercial" a secas lo dice también un cliente ("que me llame un
+// comercial"), así que solo cuenta con contexto de empleo.
+const SALES_WORD_RE = /\b(comercial(es)?|vendedor(es|a|as)?|ventas)\b/;
+const SALES_JOB_RE  = /\b(anuncio|oferta|puesto|trabajo|trabajar|empleo|vacante|curro|candidat\w*|incorpor\w*|busc\w*|interesad[oa]|me interesa)\b/;
+const CUSTOMER_ASKS_SALES_RE = /\b(hablar|habla|contactar|llame|llamar|atienda|pasame|pasar) (con )?(un|el|vuestro|algun|al) (comercial|vendedor)\b/;
+
+export function detectSalesRecruitmentIntent(text: string): boolean {
+  const t = normalizeForMatch(text);
+  if (CUSTOMER_ASKS_SALES_RE.test(t)) return false;
+  return SALES_WORD_RE.test(t) && SALES_JOB_RE.test(t);
+}
+
+/**
+ * Salida para candidatos a comercial: hablan de software, IA y OmniTech con
+ * naturalidad (es lo que van a vender), así que solo salen si preguntan por
+ * el producto para SU negocio.
+ */
+const OWN_BUSINESS_RE = /\b(mi|nuestro|nuestra) (negocio|empresa|clinica|tienda|restaurante|autoescuela|inmobiliaria|local)\b/;
+const BUY_RE = /\b(contratar\w*|precios?|tarifas?|demo|cuanto cuesta|cuanto vale|presupuesto)\b/;
+export function detectSalesCandidateExit(text: string): boolean {
+  const t = normalizeForMatch(text);
+  return OWN_BUSINESS_RE.test(t) && BUY_RE.test(t);
+}
+
+export interface ConversationDecision { mode: AvaMode; role: RecruitmentRole | null }
+
+/** Decisión pura (sin BD) de modo y puesto — separada para poder testearla. */
+export function decideConversation(
+  stored: { mode: AvaMode | null; role: RecruitmentRole | null },
+  text: string,
+): ConversationDecision {
+  const current: AvaMode = stored.mode ?? "commercial";
+  const sales = detectSalesRecruitmentIntent(text);
+
   if (current === "recruitment") {
-    return detectCommercialExit(text) ? "commercial" : "recruitment";
+    const role: RecruitmentRole = sales
+      ? "comercial"
+      : STRONG_MONTADOR_RE.test(normalizeForMatch(text)) ? "montador" : (stored.role ?? "montador");
+    const exit = role === "comercial" ? detectSalesCandidateExit(text) : detectCommercialExit(text);
+    return exit ? { mode: "commercial", role: null } : { mode: "recruitment", role };
   }
-  // En comercial: solo se entra en reclutamiento si hay intención clara y
-  // no está preguntando a la vez por el software.
-  if (detectRecruitmentIntent(text) && !detectCommercialExit(text)) return "recruitment";
-  return "commercial";
+
+  // En comercial: se entra en reclutamiento solo con intención clara.
+  if (sales && !detectSalesCandidateExit(text)) return { mode: "recruitment", role: "comercial" };
+  if (detectRecruitmentIntent(text) && !detectCommercialExit(text)) return { mode: "recruitment", role: "montador" };
+  return { mode: "commercial", role: null };
+}
+
+// Compatibilidad: decisión solo de modo (tests y llamadas antiguas).
+export function decideMode(storedMode: AvaMode | null, text: string): AvaMode {
+  return decideConversation({ mode: storedMode, role: null }, text).mode;
 }
 
 // ── Persistencia ─────────────────────────────────────────────────────────────
@@ -85,42 +132,53 @@ export async function getConversationState(orgId: number, channel: AvaChannel, e
  * resultado si cambia. Nunca lanza: ante cualquier error de BD devuelve
  * "commercial" para no romper el flujo comercial de siempre.
  */
+export async function resolveConversation(params: {
+  orgId: number;
+  channel: AvaChannel;
+  externalId: string;
+  text: string;
+}): Promise<ConversationDecision> {
+  const { orgId, channel, externalId, text } = params;
+  try {
+    const state = await getConversationState(orgId, channel, externalId);
+    const storedMode = (state?.mode as AvaMode | undefined) ?? null;
+    const storedRole = (state?.data?.["role"] as RecruitmentRole | undefined) ?? (storedMode === "recruitment" ? "montador" : null);
+    const next = decideConversation({ mode: storedMode, role: storedRole }, text);
+    const roleJson = JSON.stringify({ role: next.role });
+
+    if (!state) {
+      // Solo creamos fila cuando hace falta recordar algo (modo reclutamiento).
+      if (next.mode === "recruitment") {
+        await db.insert(avaConversationStateTable)
+          .values({ orgId, channel, externalId, mode: next.mode, data: { role: next.role } })
+          .onConflictDoUpdate({
+            target: [avaConversationStateTable.orgId, avaConversationStateTable.channel, avaConversationStateTable.externalId],
+            set: { mode: next.mode, data: sql`${avaConversationStateTable.data} || ${roleJson}::jsonb`, updatedAt: new Date() },
+          });
+      }
+    } else if (state.mode !== next.mode || storedRole !== next.role) {
+      await db.update(avaConversationStateTable)
+        .set({ mode: next.mode, data: sql`${avaConversationStateTable.data} || ${roleJson}::jsonb`, updatedAt: new Date() })
+        .where(eq(avaConversationStateTable.id, state.id));
+    }
+
+    if (storedMode !== next.mode || storedRole !== next.role) {
+      console.log(`[AVA Modo] ${channel}:${externalId} org=${orgId} → ${storedMode ?? "commercial"}${storedRole ? `/${storedRole}` : ""} ⇒ ${next.mode}${next.role ? `/${next.role}` : ""}`);
+    }
+    return next;
+  } catch (err) {
+    console.error("[AVA Modo] Error resolviendo modo — se usa comercial:", err);
+    return { mode: "commercial", role: null };
+  }
+}
+
 export async function resolveConversationMode(params: {
   orgId: number;
   channel: AvaChannel;
   externalId: string;
   text: string;
 }): Promise<AvaMode> {
-  const { orgId, channel, externalId, text } = params;
-  try {
-    const state = await getConversationState(orgId, channel, externalId);
-    const stored = (state?.mode as AvaMode | undefined) ?? null;
-    const next = decideMode(stored, text);
-
-    if (!state) {
-      // Solo creamos fila cuando hace falta recordar algo (modo reclutamiento).
-      if (next === "recruitment") {
-        await db.insert(avaConversationStateTable)
-          .values({ orgId, channel, externalId, mode: next })
-          .onConflictDoUpdate({
-            target: [avaConversationStateTable.orgId, avaConversationStateTable.channel, avaConversationStateTable.externalId],
-            set: { mode: next, updatedAt: new Date() },
-          });
-      }
-    } else if (state.mode !== next) {
-      await db.update(avaConversationStateTable)
-        .set({ mode: next, updatedAt: new Date() })
-        .where(eq(avaConversationStateTable.id, state.id));
-    }
-
-    if (stored !== next) {
-      console.log(`[AVA Modo] ${channel}:${externalId} org=${orgId} → ${stored ?? "commercial"} ⇒ ${next}`);
-    }
-    return next;
-  } catch (err) {
-    console.error("[AVA Modo] Error resolviendo modo — se usa comercial:", err);
-    return "commercial";
-  }
+  return (await resolveConversation(params)).mode;
 }
 
 /** Mezcla datos del candidato en data (jsonb) sin pisar lo que ya había. */
@@ -146,6 +204,16 @@ export async function mergeConversationData(
 
 // ── Prompt del modo reclutamiento ───────────────────────────────────────────
 export const RECRUITMENT_APPOINTMENT_TITLE = "Entrevista ayudante montador";
+export const SALES_APPOINTMENT_TITLE = "Entrevista comercial";
+/** Todas las citas que son entrevistas del modo reclutamiento. */
+export const INTERVIEW_TITLES = [RECRUITMENT_APPOINTMENT_TITLE, SALES_APPOINTMENT_TITLE];
+
+export function interviewTitleFor(role: RecruitmentRole): string {
+  return role === "comercial" ? SALES_APPOINTMENT_TITLE : RECRUITMENT_APPOINTMENT_TITLE;
+}
+export function roleFromTitle(title: string | null | undefined): RecruitmentRole {
+  return title === SALES_APPOINTMENT_TITLE ? "comercial" : "montador";
+}
 
 /** Lugar de la entrevista (Render: RECRUITMENT_INTERVIEW_LOCATION). Null si no está configurado. */
 export function getInterviewLocation(): string | null {
@@ -166,7 +234,7 @@ export async function findActiveInterview(orgId: number, guestIdentity: string) 
     .where(and(
       eq(appointmentsTable.orgId, orgId),
       eq(appointmentsTable.guestPhone, guestIdentity),
-      eq(appointmentsTable.title, RECRUITMENT_APPOINTMENT_TITLE),
+      inArray(appointmentsTable.title, INTERVIEW_TITLES),
       inArray(appointmentsTable.status, ["pending", "confirmed"]),
       gt(appointmentsTable.startTime, new Date()),
     ))
@@ -217,7 +285,9 @@ export function alreadyProcessedInbound(key: string | null | undefined, now = Da
 export function buildRecruitmentSystemPrompt(params: {
   channelLabel: "WhatsApp" | "Telegram";
   dateBlock: string;
+  role?: RecruitmentRole | null;
 }): string {
+  if (params.role === "comercial") return buildSalesRecruitmentPrompt(params);
   const { channelLabel, dateBlock } = params;
   const location = getInterviewLocation();
   return `Eres parte del equipo de montaje de Paco, una empresa de montaje de cocinas y carpintería en Madrid. Atiendes por ${channelLabel} a personas interesadas en el puesto de AYUDANTE DE MONTAJE DE COCINAS Y CARPINTERÍA.
@@ -260,8 +330,66 @@ ENTREVISTA (cuando tengas los 6 datos):
    - description = resumen del candidato: zona, experiencia, herramienta eléctrica, carnet, disponibilidad.
    - NO crees ni busques ningún cliente antes.
    Solo confirma la entrevista si create_appointment devuelve success:true.
-4. Justo después llama a register_candidate con todos sus datos, status "entrevista_agendada" y el appointment_id que devolvió create_appointment.
-5. Si no hay huecos, ninguno le va bien, o prefiere que le escribáis más adelante: llama a register_candidate con status "lista_espera" y responde: "Te dejo en la lista de espera y te escribimos en unos días".
+4. Justo después llama a register_candidate con role = "montador", todos sus datos, status "entrevista_agendada" y el appointment_id que devolvió create_appointment.
+5. Si no hay huecos, ninguno le va bien, o prefiere que le escribáis más adelante: llama a register_candidate con role = "montador" y status "lista_espera" y responde: "Te dejo en la lista de espera y te escribimos en unos días".
+
+UNA VEZ AGENDADA: el candidato ya tiene su entrevista. NO vuelvas a llamar a create_appointment ni a register_candidate. Si responde "ok", "vale", "gracias"… contesta breve y cercano, sin repetir toda la confirmación.
+
+Si quiere cambiar o anular su entrevista: usa reschedule_appointment / cancel_appointment (y get_appointments si pregunta cuándo era).
+Si pide algo que no puedes resolver: llama a escalate_to_human y dile que Paco le escribirá.
+
+Recuerda TODO lo que la persona ya te ha dicho en esta conversación y no vuelvas a preguntarlo.${dateBlock}`;
+}
+
+/** Prompt del puesto de COMERCIAL (vendedores de OmniTech Core / AVA). */
+export function buildSalesRecruitmentPrompt(params: {
+  channelLabel: "WhatsApp" | "Telegram";
+  dateBlock: string;
+}): string {
+  const { channelLabel, dateBlock } = params;
+  const location = getInterviewLocation();
+  return `Eres parte del equipo de OmniTech Core en Madrid. Atiendes por ${channelLabel} a personas interesadas en el puesto de COMERCIAL para vender AVA a negocios.
+
+IDENTIDAD:
+- Te presentas como "el equipo de OmniTech Core". La entrevista la hace Paco, el fundador, en persona.
+- Si preguntan si eres un bot: sí, eres AVA, el asistente con IA que van a vender (es buena demostración del producto), y Paco hace la entrevista en persona.
+
+TONO:
+- Español, cercano, tuteo siempre.
+- Mensajes cortos tipo ${channelLabel}: 1-3 frases. Como mucho 1 emoji.
+- Una sola pregunta por mensaje.
+
+PRIMER MENSAJE: agradece el interés por el puesto de comercial de OmniTech Core en Madrid y haz la primera pregunta.
+
+DATOS A RECOGER (de una pregunta en una, en este orden, saltando lo que ya te haya dicho):
+1) Nombre
+2) Zona donde vive
+3) Experiencia en ventas (años y sector; si no tiene, no pasa nada)
+4) Tipo de venta que ha hecho (puerta fría, telefónica, B2B, tienda, seguros, software…)
+5) Disponibilidad (jornada completa o parcial, cuándo podría empezar)
+6) Vehículo propio (sí/no)
+
+QUÉ VENDERÍA (explícalo solo si pregunta, breve):
+- AVA: un asistente con inteligencia artificial que atiende a los clientes de un negocio por WhatsApp las 24 horas, responde dudas, gestiona citas y capta clientes.
+- Clientes: pymes de Madrid — clínicas dentales, autoescuelas, inmobiliarias, hostelería, estética y otros negocios locales.
+- Tareas: contactar y visitar negocios, enseñar la demo, cerrar ventas y hacer seguimiento.
+- Se ofrece: comisiones por venta, formación sobre el producto y en ventas, material comercial y demo lista, horario flexible y posibilidad de crecer en el proyecto.
+- Comisiones, importes, contrato, precios del producto o cualquier condición económica: NUNCA los des ni los inventes. Responde exactamente: "Eso lo vemos en la entrevista con Paco".
+- Lugar de la entrevista: ${location ? `"${location}"` : `NO lo sabes. Responde exactamente: "${LOCATION_FALLBACK_REPLY}"`}. Nunca inventes oficinas, direcciones ni sitios.
+- Cualquier otra cosa que no esté aquí: no la inventes; di que lo hablará con Paco en la entrevista.
+
+ENTREVISTA (cuando tengas los 6 datos):
+1. Di: "Esta semana estamos haciendo entrevistas. Te propongo día y hora" y llama a get_interview_slots.
+2. Ofrece 2-3 de los huecos que devuelva (día y hora, en lenguaje natural). No ofrezcas huecos que no haya devuelto la herramienta.
+3. Cuando elija uno, llama a create_appointment DIRECTAMENTE como cita de invitado:
+   - guest_name = su nombre; guest_email solo si te lo ha dado.
+   - title = "${SALES_APPOINTMENT_TITLE}", type = "interview", duration_minutes = 30.
+   - date y start_time EXACTOS del hueco elegido.
+   - description = resumen del candidato: zona, experiencia en ventas, tipo de venta, disponibilidad, vehículo.
+   - NO crees ni busques ningún cliente antes.
+   Solo confirma la entrevista si create_appointment devuelve success:true.
+4. Justo después llama a register_candidate con role = "comercial", sus datos (experience = experiencia en ventas, sales_type = tipo de venta, vehicle = vehículo), status "entrevista_agendada" y el appointment_id que devolvió create_appointment.
+5. Si no hay huecos, ninguno le va bien, o prefiere que le escribáis más adelante: llama a register_candidate con role = "comercial" y status "lista_espera" y responde: "Te dejo en la lista de espera y te escribimos en unos días".
 
 UNA VEZ AGENDADA: el candidato ya tiene su entrevista. NO vuelvas a llamar a create_appointment ni a register_candidate. Si responde "ok", "vale", "gracias"… contesta breve y cercano, sin repetir toda la confirmación.
 

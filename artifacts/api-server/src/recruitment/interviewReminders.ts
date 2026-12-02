@@ -20,7 +20,7 @@ import { db, appointmentsTable, avaConversationStateTable, messagesTable } from 
 import { and, eq, gt, inArray, isNull, lt } from "drizzle-orm";
 import { apptDateDisplay, apptTimeDisplay } from "../utils/timezone";
 import { sendApprovedWhatsAppTemplate } from "../utils/approvedWhatsAppTemplates";
-import { RECRUITMENT_APPOINTMENT_TITLE, getInterviewLocation } from "./recruitmentMode";
+import { INTERVIEW_TITLES, getInterviewLocation, roleFromTitle, type RecruitmentRole } from "./recruitmentMode";
 import { sendAdminTelegram } from "../skills/recruitmentSkills";
 
 const EVENING_HOUR = 18;           // desde esta hora se recuerda la entrevista de mañana
@@ -55,11 +55,11 @@ export function isReminderDue(appt: { startTime: Date; createdAt: Date }, now: D
   return false;
 }
 
-export function buildReminderText(name: string | null, startTime: Date): string {
+export function buildReminderText(name: string | null, startTime: Date, role: RecruitmentRole = "montador"): string {
   const first = name?.trim().split(/\s+/)[0];
   const location = getInterviewLocation();
   return [
-    `¡Hola${first ? `, ${first}` : ""}! 👋 Te recordamos tu entrevista para el puesto de ayudante de montaje de cocinas: ${apptDateDisplay(startTime)} a las ${apptTimeDisplay(startTime)}${location ? `, en ${location}` : ""}.`,
+    `¡Hola${first ? `, ${first}` : ""}! 👋 Te recordamos tu entrevista para el puesto de ${role === "comercial" ? "comercial de OmniTech Core" : "ayudante de montaje de cocinas"}: ${apptDateDisplay(startTime)} a las ${apptTimeDisplay(startTime)}${location ? `, en ${location}` : ""}.`,
     location ? "" : "Paco te confirma el sitio por aquí antes de la entrevista.",
     "Si no puedes venir, avísanos por aquí y la cambiamos.",
   ].filter(Boolean).join("\n");
@@ -73,7 +73,7 @@ export async function runInterviewReminderTick(now = new Date()): Promise<Remind
 
   const rows = await db.select().from(appointmentsTable)
     .where(and(
-      eq(appointmentsTable.title, RECRUITMENT_APPOINTMENT_TITLE),
+      inArray(appointmentsTable.title, INTERVIEW_TITLES),
       inArray(appointmentsTable.status, ["pending", "confirmed"]),
       isNull(appointmentsTable.reminderSentAt),
       gt(appointmentsTable.startTime, now),
@@ -98,7 +98,7 @@ export async function runInterviewReminderTick(now = new Date()): Promise<Remind
       .returning({ id: appointmentsTable.id });
     if (claimed.length === 0) continue;
 
-    const text = buildReminderText(appt.guestName, appt.startTime);
+    const text = buildReminderText(appt.guestName, appt.startTime, roleFromTitle(appt.title));
     // Import diferido: routes/whatsapp arrastra todo el pipeline de AVA.
     const { sendAutoReply } = await import("../routes/whatsapp");
     let ok = await sendAutoReply(appt.orgId, appt.guestPhone, text).catch(() => false);

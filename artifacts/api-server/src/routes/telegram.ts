@@ -24,7 +24,7 @@ import { getProviderSingleton } from "../ai/types";
 // Modo reclutamiento (candidatos a ayudante de montador) — convive con el
 // modo comercial en el mismo bot. Ver recruitment/recruitmentMode.ts.
 import { isAdminChat, handleAdminMessage } from "../recruitment/adminAssistant";
-import { resolveConversationMode, buildRecruitmentSystemPrompt, guardRecruitmentToolCall, alreadyProcessedInbound, type AvaMode } from "../recruitment/recruitmentMode";
+import { resolveConversation, buildRecruitmentSystemPrompt, type RecruitmentRole, guardRecruitmentToolCall, alreadyProcessedInbound, type AvaMode } from "../recruitment/recruitmentMode";
 
 // ── Two routers: one public (webhook), one authenticated ─────────────────────
 export const telegramWebhookRouter = Router(); // mounted before requireAuth
@@ -152,6 +152,7 @@ async function generateTelegramAIReply(params: {
   client:        { id: number; name: string; status: string; leadScore?: string | null; company?: string | null; tags?: string | null; notes?: string | null } | null;
   // "recruitment" → prompt y catálogo de reclutamiento; por defecto comercial.
   mode?:         AvaMode;
+  role?:         RecruitmentRole | null;
 }): Promise<string | null> {
   const { orgId, orgName, text, senderName, chatId, excludeMsgId, client } = params;
   const mode: AvaMode = params.mode ?? "commercial";
@@ -248,7 +249,7 @@ async function generateTelegramAIReply(params: {
   // negocio ni ficha CRM — ese contexto es de OmniTech y no debe filtrarse
   // a un candidato.
   const systemPrompt = isRecruitment
-    ? buildRecruitmentSystemPrompt({ channelLabel: "Telegram", dateBlock })
+    ? buildRecruitmentSystemPrompt({ channelLabel: "Telegram", dateBlock, role: params.role ?? null })
     : `Eres el asistente comercial inteligente de *${orgName}* en Telegram. Actúas como comercial consultivo senior.
 
 MISIÓN: Convertir cada conversación en una oportunidad de negocio real.
@@ -990,7 +991,8 @@ async function processIncomingTelegramMessage(orgId: number, msg: TgMessage): Pr
   }
 
   // ── Modo de la conversación (comercial / reclutamiento), por chat_id ──────
-  const convMode = await resolveConversationMode({ orgId, channel: "telegram", externalId: String(chatId), text });
+  const conv = await resolveConversation({ orgId, channel: "telegram", externalId: String(chatId), text });
+  const convMode = conv.mode;
   const isRecruitment = convMode === "recruitment";
 
   // En reclutamiento "vale" / "perfecto" de un candidato no es aceptar un
@@ -1214,6 +1216,7 @@ async function processIncomingTelegramMessage(orgId: number, msg: TgMessage): Pr
       excludeMsgId: savedInboundId,
       client: client ?? null,
       mode:   convMode,
+      role:   conv.role,
     });
 
     console.log(`[Telegram AI] reply generated=${!!aiReply} | len=${aiReply?.length ?? 0}`);
