@@ -1,5 +1,6 @@
 import { getWhatsAppCreds } from "./integrationCreds";
 import { logger } from "../lib/logger";
+import { metaGraphBase } from "./metaGraph";
 
 export type ApprovedWhatsAppTemplateKind = "lead_welcome" | "appointment_confirmation" | "interview_reminder" | "ad_lead_welcome";
 
@@ -30,7 +31,7 @@ export async function sendApprovedWhatsAppTemplate(
   }
   const to = toRaw.replace(/\D/g, "");
   if (to.length < 8) return false;
-  const response = await fetch(`https://graph.facebook.com/v19.0/${creds.phoneNumberId}/messages`, {
+  const response = await fetch(`${metaGraphBase()}/${creds.phoneNumberId}/messages`, {
     method: "POST",
     headers: { Authorization: `Bearer ${creds.accessToken}`, "Content-Type": "application/json" },
     body: JSON.stringify({

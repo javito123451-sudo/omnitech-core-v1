@@ -3,6 +3,7 @@ import { db, clientsTable } from "@workspace/db";
 import { eq, desc, count, sql, and, inArray } from "drizzle-orm";
 import { requirePermission } from "../middlewares/permissions";
 import { getWhatsAppCreds, logIntegrationEvent } from "../utils/integrationCreds";
+import { metaGraphBase } from "../utils/metaGraph";
 
 export const marketingRouter = Router();
 
@@ -46,7 +47,7 @@ async function sendWhatsAppMessage(
 
   try {
     const r = await fetch(
-      `https://graph.facebook.com/v19.0/${phoneNumberId}/messages`,
+      `${metaGraphBase()}/${phoneNumberId}/messages`,
       {
         method:  "POST",
         headers: {

@@ -13,10 +13,10 @@ import type {
   ReceiveMessagePayload,
 } from "../types";
 import { IntegrationRegistry } from "../integrationRegistry";
+import { metaGraphBase } from "../../utils/metaGraph";
 
 // ── Meta API helpers ──────────────────────────────────────────────────────────
 
-const META_API_BASE = "https://graph.facebook.com/v19.0";
 
 function getCreds(ctx: AdapterContext): { phoneNumberId: string; accessToken: string } | null {
   const p = ctx.credentials["phoneNumberId"];
@@ -32,7 +32,7 @@ async function metaApiGET(
   const creds = getCreds(ctx);
   if (!creds) return { ok: false, data: null, status: 0, error: "Missing credentials" };
   try {
-    const r = await fetch(`${META_API_BASE}${endpoint}`, {
+    const r = await fetch(`${metaGraphBase()}${endpoint}`, {
       headers: { Authorization: `Bearer ${creds.accessToken}` },
     });
     const data = await r.json().catch(() => null);
@@ -50,7 +50,7 @@ async function metaApiPOST(
   const creds = getCreds(ctx);
   if (!creds) return { ok: false, data: null, status: 0, error: "Missing credentials" };
   try {
-    const r = await fetch(`${META_API_BASE}${endpoint}`, {
+    const r = await fetch(`${metaGraphBase()}${endpoint}`, {
       method: "POST",
       headers: {
         Authorization: `Bearer ${creds.accessToken}`,
@@ -174,7 +174,7 @@ const WhatsAppAdapter: IntegrationAdapter = {
         const blob = new Blob([audioBuffer as any], { type: "audio/ogg" });
         form.append("messaging_product", "whatsapp");
         form.append("file", blob, "ava-voice.ogg");
-        const uploadRes = await fetch(`${META_API_BASE}/${creds.phoneNumberId}/media`, {
+        const uploadRes = await fetch(`${metaGraphBase()}/${creds.phoneNumberId}/media`, {
           method: "POST",
           headers: { Authorization: `Bearer ${creds.accessToken}` },
           body: form as any,
@@ -283,10 +283,10 @@ export async function sendVoice(toRaw: string, audioBuffer: Buffer, creds?: { ac
     const blob = new Blob([audioBuffer as any], { type: "audio/ogg" });
     form.append("messaging_product", "whatsapp");
     form.append("file", blob, "ava-voice.ogg");
-    const uploadRes = await fetch(`https://graph.facebook.com/v19.0/${phoneNumberId}/media`, { method: "POST", headers: { Authorization: `Bearer ${token}` }, body: form as any });
+    const uploadRes = await fetch(`${metaGraphBase()}/${phoneNumberId}/media`, { method: "POST", headers: { Authorization: `Bearer ${token}` }, body: form as any });
     const uploadData: any = await uploadRes.json();
     if (!uploadRes.ok || !uploadData?.id) return false;
-    const sendRes = await fetch(`https://graph.facebook.com/v19.0/${phoneNumberId}/messages`, { method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` }, body: JSON.stringify({ messaging_product: "whatsapp", to, type: "audio", audio: { id: uploadData.id } }) });
+    const sendRes = await fetch(`${metaGraphBase()}/${phoneNumberId}/messages`, { method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` }, body: JSON.stringify({ messaging_product: "whatsapp", to, type: "audio", audio: { id: uploadData.id } }) });
     const sendData: any = await sendRes.json().catch(() => ({}));
     console.log(`[WhatsApp] sendVoice Meta status=${sendRes.status} data=${JSON.stringify(sendData).slice(0,300)}`);
     if (!sendRes.ok) return false;

@@ -1,14 +1,13 @@
 /**
  * Meta Lead Ads — cliente mínimo de la Graph API (fetch nativo, sin SDK).
- * La versión se configura con META_GRAPH_VERSION (por defecto v25.0).
+ * La versión sale de utils/metaGraph.ts (META_GRAPH_VERSION, por defecto v25.0).
  */
 
 import type { MetaLeadDetails } from "./mapper";
 
-export function graphBaseUrl(): string {
-  const version = (process.env.META_GRAPH_VERSION || "v25.0").trim();
-  return `https://graph.facebook.com/${version.startsWith("v") ? version : `v${version}`}`;
-}
+import { metaGraphBase } from "../utils/metaGraph";
+
+export const graphBaseUrl = metaGraphBase;
 
 export class MetaGraphError extends Error {
   constructor(message: string, public readonly status: number, public readonly retryable: boolean) {
