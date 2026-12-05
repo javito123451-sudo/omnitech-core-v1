@@ -44,6 +44,7 @@ import { correlateInboundContact } from "../outreach/webhooks/inboundCorrelation
 // Modo reclutamiento (candidatos a ayudante de montador) — convive con el
 // modo comercial en el mismo número. Ver recruitment/recruitmentMode.ts.
 import { resolveConversation, buildRecruitmentSystemPrompt, type RecruitmentRole, guardRecruitmentToolCall, alreadyProcessedInbound, type AvaMode } from "../recruitment/recruitmentMode";
+import { metaGraphBase } from "../utils/metaGraph";
 
 export const whatsappRouter = Router();
 export const whatsappWebhookRouter = Router();
@@ -127,7 +128,7 @@ export async function sendAutoReply(orgId: number, toPhone: string, message: str
   }
 
   try {
-    const r = await fetch(`https://graph.facebook.com/v19.0/${phoneNumberId}/messages`, {
+    const r = await fetch(`${metaGraphBase()}/${phoneNumberId}/messages`, {
       method: "POST",
       headers: {
         "Authorization": `Bearer ${accessToken}`,
@@ -485,7 +486,7 @@ async function downloadWhatsAppAudio(
 ): Promise<{ buffer: Buffer; mimeType: string } | null> {
   try {
     // Step 1: resolve the temporary download URL
-    const metaRes = await fetch(`https://graph.facebook.com/v19.0/${mediaId}`, {
+    const metaRes = await fetch(`${metaGraphBase()}/${mediaId}`, {
       headers: { Authorization: `Bearer ${accessToken}` },
     });
     if (!metaRes.ok) {
@@ -1399,7 +1400,7 @@ whatsappRouter.post("/verify", requirePermission("whatsapp.write"), async (req, 
     }
 
     const metaRes = await fetch(
-      `https://graph.facebook.com/v19.0/${creds.phoneNumberId}?fields=verified_name,display_phone_number,quality_rating`,
+      `${metaGraphBase()}/${creds.phoneNumberId}?fields=verified_name,display_phone_number,quality_rating`,
       { headers: { Authorization: `Bearer ${creds.accessToken}` } },
     );
     const metaData = await metaRes.json() as {
@@ -1453,7 +1454,7 @@ whatsappRouter.get("/status", requirePermission("whatsapp.read"), async (req, re
     if (creds) {
       try {
         const r = await fetch(
-          `https://graph.facebook.com/v19.0/${creds.phoneNumberId}?fields=verified_name,display_phone_number,quality_rating`,
+          `${metaGraphBase()}/${creds.phoneNumberId}?fields=verified_name,display_phone_number,quality_rating`,
           { headers: { Authorization: `Bearer ${creds.accessToken}` } },
         );
         const j = await r.json() as Record<string, unknown> & { error?: unknown };
@@ -1536,7 +1537,7 @@ whatsappRouter.post("/send", requirePermission("whatsapp.write"), async (req, re
 
   try {
     const r = await fetch(
-      "https://graph.facebook.com/v19.0/" + creds.phoneNumberId + "/messages",
+      metaGraphBase() + "/" + creds.phoneNumberId + "/messages",
       {
         method: "POST",
         headers: {
@@ -1623,7 +1624,7 @@ whatsappRouter.post("/test-send", requirePermission("whatsapp.write"), async (re
 
   try {
     const r = await fetch(
-      "https://graph.facebook.com/v19.0/" + creds.phoneNumberId + "/messages",
+      metaGraphBase() + "/" + creds.phoneNumberId + "/messages",
       {
         method: "POST",
         headers: {
