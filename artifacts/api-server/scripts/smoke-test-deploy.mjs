@@ -82,6 +82,32 @@ async function main() {
     },
   );
 
+  await check(
+    "Meta Lead Ads webhook verify route is mounted and rejects a bad token (GET /api/meta-leads/webhook → 403)",
+    async () => {
+      const url = `${BASE_URL}/api/meta-leads/webhook?hub.mode=subscribe&hub.verify_token=__smoke_test_invalid__&hub.challenge=1234`;
+      const res = await withTimeout(fetch(url), TIMEOUT_MS);
+      if (res.status !== 403) throw new Error(`expected 403, got ${res.status}`);
+    },
+  );
+
+  await check(
+    "Meta Lead Ads webhook rejects unsigned events (POST /api/meta-leads/webhook → 401/403)",
+    async () => {
+      // Sin X-Hub-Signature-256 nunca se procesa nada: 401 (firma inválida) o
+      // 403 (META_APP_SECRET sin configurar). Cualquier otro código = mal montado.
+      const res = await withTimeout(
+        fetch(`${BASE_URL}/api/meta-leads/webhook`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ object: "page", entry: [] }),
+        }),
+        TIMEOUT_MS,
+      );
+      if (res.status !== 401 && res.status !== 403) throw new Error(`expected 401/403, got ${res.status}`);
+    },
+  );
+
   console.log("");
   if (failures > 0) {
     console.error(`${failures} check(s) failed.`);

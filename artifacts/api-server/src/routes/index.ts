@@ -15,6 +15,7 @@ import { memoryRouter } from "./memory";
 import { quotesRouter } from "./quotes";
 import { executiveRouter } from "./executive";
 import { whatsappRouter, whatsappWebhookRouter } from "./whatsapp";
+import { metaLeadAdsRouter, metaLeadAdsWebhookRouter } from "./metaLeadAds";
 import { telegramRouter, telegramWebhookRouter } from "./telegram";
 import { integrationsRouter } from "./integrations";
 import { requireAuth, resolveOrg } from "../middlewares/auth";
@@ -75,6 +76,8 @@ router.use("/invitations", invitationsRouter);
 
 // ── WhatsApp webhook — public (Meta calls this without auth) ──────────────────
 router.use("/whatsapp", whatsappWebhookRouter);
+// Meta Lead Ads — webhook público de leadgen (firma HMAC obligatoria, ver routes/metaLeadAds.ts)
+router.use("/meta-leads", metaLeadAdsWebhookRouter);
 
 // ── Telegram webhook — public (Telegram calls this without auth) ──────────────
 router.use("/telegram", telegramWebhookRouter);
@@ -141,6 +144,7 @@ router.use("/executive",     requireModule("analytics"),       executiveRouter);
 router.use("/whatsapp",      requireModule("whatsapp"),        whatsappRouter);
 router.use("/telegram",      requireModule("ai_agents"),       telegramRouter);
 router.use("/integrations",  requireModule("integrations"),    integrationsRouter);
+router.use("/meta-lead-ads", requireModule("integrations"),    metaLeadAdsRouter);
 router.use("/import",        requireModule("omni_import_ai"),  importAiRouter);
 router.use("/knowledge-base",requireModule("knowledge_base"),   knowledgeBaseRouter);
 router.use("/docs",          requireModule("omni_docs"),       docsRouter);

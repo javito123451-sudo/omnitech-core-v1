@@ -1,7 +1,7 @@
 import { getWhatsAppCreds } from "./integrationCreds";
 import { logger } from "../lib/logger";
 
-export type ApprovedWhatsAppTemplateKind = "lead_welcome" | "appointment_confirmation" | "interview_reminder";
+export type ApprovedWhatsAppTemplateKind = "lead_welcome" | "appointment_confirmation" | "interview_reminder" | "ad_lead_welcome";
 
 const TEMPLATE_ENV: Record<ApprovedWhatsAppTemplateKind, string> = {
   lead_welcome:             "WHATSAPP_TEMPLATE_LEAD_WELCOME",
@@ -9,6 +9,9 @@ const TEMPLATE_ENV: Record<ApprovedWhatsAppTemplateKind, string> = {
   // Recordatorio de entrevista (modo reclutamiento) cuando ya pasó la
   // ventana de 24 h de WhatsApp. Parámetros: {{1}} nombre, {{2}} fecha y hora.
   interview_reminder:       "WHATSAPP_TEMPLATE_INTERVIEW_REMINDER",
+  // Primer contacto con un lead de anuncio de Meta (Lead Ads). Parámetros:
+  // {{1}} nombre del lead, {{2}} nombre del negocio (organización).
+  ad_lead_welcome:          "WHATSAPP_TEMPLATE_AD_LEAD_WELCOME",
 };
 
 /** Send only pre-approved Meta templates: public lead capture is an outbound
