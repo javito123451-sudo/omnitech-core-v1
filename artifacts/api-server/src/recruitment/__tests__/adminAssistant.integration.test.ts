@@ -3,20 +3,27 @@
 // trataba como cliente y respondía "no tienes citas"). Postgres real; el LLM
 // está guionizado y Telegram simulado.
 import { describe, it, expect, beforeAll, afterAll, vi } from "vitest";
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 
-const llm = vi.hoisted(() => ({ calls: [] as Array<{ system: string; tools: string[] }> }));
+const llm = vi.hoisted(() => ({ calls: [] as Array<{ system: string; tools: string[]; history: number }> }));
+const waSend = vi.hoisted(() => vi.fn(async () => ({ success: true, providerId: "wamid.x" })));
+vi.mock("../../hub", () => ({ IntegrationManager: { send: waSend } }));
 vi.mock("../../ai/types", async (orig) => {
   const actual = await orig<typeof import("../../ai/types")>();
+  const call = (name: string, args: Record<string, unknown>) => ({ text: "", toolCalls: [{ id: `c-${name}`, type: "function", function: { name, arguments: JSON.stringify(args) } }] });
   return {
     ...actual,
     getProviderSingleton: () => ({
       id: "scripted", name: "scripted",
       async generate(messages: Array<{ role: string; content: unknown }>, opts?: { tools?: Array<{ function: { name: string } }> }) {
-        llm.calls.push({ system: String(messages[0]?.content), tools: (opts?.tools ?? []).map((t) => t.function.name) });
+        llm.calls.push({ system: String(messages[0]?.content), tools: (opts?.tools ?? []).map((t) => t.function.name), history: messages.length });
         const last = messages[messages.length - 1]!;
         if (last.role === "tool") return { text: String(last.content) };
-        return { text: "", toolCalls: [{ id: "c1", type: "function", function: { name: "list_interviews", arguments: JSON.stringify({ scope: "proximas" }) } }] };
+        const userText = String(last.content).toLowerCase();
+        if (userText.startsWith("dile a daniel")) return call("prepare_message_to_candidate", { name: "Daniel", text: "Hola Daniel, la entrevista se pasa a las 18:00. ¡Nos vemos!" });
+        if (userText.startsWith("mándaselo ya a maicol")) return call("send_pending_message", {});
+        if (userText === "envía") return call("send_pending_message", {});
+        return call("list_interviews", { scope: "proximas" });
       },
     }),
   };
@@ -29,10 +36,10 @@ vi.stubGlobal("fetch", vi.fn(async (_url: string, init?: { body?: string }) => {
   return { ok: true, status: 200, json: async () => ({ ok: true, result: {} }) };
 }));
 
-const { db, appointmentsTable, orgIntegrationsTable, clientsTable } = await import("@workspace/db");
+const { db, appointmentsTable, orgIntegrationsTable, clientsTable, avaConversationStateTable, messagesTable } = await import("@workspace/db");
 const { encryptCredentials } = await import("../../utils/integrationCreds");
 const { processIncomingTelegramMessageForTests } = await import("../../routes/telegram");
-const { isAdminChat, formatInterviewList } = await import("../adminAssistant");
+const { isAdminChat, formatInterviewList, isSendConfirmation } = await import("../adminAssistant");
 const { createTempOrgs, deleteTempOrgs } = await import("../../test-utils/tempOrgs");
 
 const hasRealDb = !process.env.DATABASE_URL?.includes("placeholder");
@@ -46,6 +53,10 @@ describe("isAdminChat", () => {
     delete process.env["RECRUITMENT_ADMIN_TELEGRAM_CHAT_ID"];
     expect(isAdminChat(8999196249)).toBe(false);
   });
+  it("confirmación de envío: solo mensajes cortos y sin peros", () => {
+    for (const t of ["envía", "Envíalo", "sí", "Si", "ok", "dale", "mándalo"]) expect(isSendConfirmation(t)).toBe(true);
+    for (const t of ["vale, pero cambia la hora", "no", "espera", "dile a Daniel que venga antes"]) expect(isSendConfirmation(t)).toBe(false);
+  });
   it("lista vacía", () => {
     expect(formatInterviewList([], "hoy")).toContain("no hay ninguna");
   });
@@ -58,7 +69,15 @@ describe.skipIf(!hasRealDb)("AVA modo Paco — agenda ordenada", () => {
   beforeAll(async () => {
     process.env["RECRUITMENT_ADMIN_TELEGRAM_CHAT_ID"] = ADMIN;
     [orgId] = await createTempOrgs(1, "paco");
-    await db.insert(orgIntegrationsTable).values({ orgId, integrationSlug: "telegram", status: "active", credentialsEnc: encryptCredentials({ botToken: "T" }) });
+    await db.insert(orgIntegrationsTable).values([
+      { orgId, integrationSlug: "telegram", status: "active", credentialsEnc: encryptCredentials({ botToken: "T" }) },
+      { orgId, integrationSlug: "whatsapp", status: "active", credentialsEnc: encryptCredentials({ phoneNumberId: `PN-${Date.now()}`, accessToken: "x" }) },
+    ]);
+    // Daniel y Maicol hablaron por WhatsApp (modo reclutamiento).
+    await db.insert(avaConversationStateTable).values([
+      { orgId, channel: "whatsapp", externalId: "34642301921", mode: "recruitment", data: { role: "montador" } },
+      { orgId, channel: "whatsapp", externalId: "34742011918", mode: "recruitment", data: { role: "montador" } },
+    ]);
     const base = { orgId, title: "Entrevista ayudante montador", type: "interview", status: "pending", clientId: null };
     // Insertadas desordenadas a propósito; una pasada y una anulada no deben salir.
     await db.insert(appointmentsTable).values([
@@ -71,6 +90,7 @@ describe.skipIf(!hasRealDb)("AVA modo Paco — agenda ordenada", () => {
   });
 
   afterAll(async () => {
+    await db.delete(messagesTable).where(eq(messagesTable.orgId, orgId));
     await db.delete(appointmentsTable).where(eq(appointmentsTable.orgId, orgId));
     await deleteTempOrgs([orgId]);
     delete process.env["RECRUITMENT_ADMIN_TELEGRAM_CHAT_ID"];
@@ -83,7 +103,7 @@ describe.skipIf(!hasRealDb)("AVA modo Paco — agenda ordenada", () => {
       text: "Pónmelos en orden las más próximas primero",
     });
     expect(llm.calls[0]!.system).toContain("hablando con Paco");
-    expect(llm.calls[0]!.tools).toEqual(["list_interviews", "cancel_interview"]);
+    expect(llm.calls[0]!.tools).toEqual(["list_interviews", "cancel_interview", "prepare_message_to_candidate", "send_pending_message"]);
 
     const reply = sent.find((s) => s.chat === ADMIN)!.text;
     const order = ["Daniel", "Maicol", "Wilson"].map((n) => reply.indexOf(n));
@@ -104,5 +124,40 @@ describe.skipIf(!hasRealDb)("AVA modo Paco — agenda ordenada", () => {
       text: "Ponme las citas en orden",
     });
     for (const c of llm.calls) expect(c.system).not.toContain("hablando con Paco");
+  });
+
+  const fromPaco = (text: string, id: number) => processIncomingTelegramMessageForTests(orgId, {
+    message_id: id, from: { id: Number(ADMIN), first_name: "F.J." }, chat: { id: Number(ADMIN) }, text,
+  });
+
+  it("responder a un candidato: borrador → no se envía → 'envía' → se envía por WhatsApp y queda en su historial", async () => {
+    sent.length = 0; waSend.mockClear();
+    await fromPaco("Dile a Daniel que la entrevista se pasa a las 18", 10);
+    expect(waSend).not.toHaveBeenCalled();
+    const draft = sent.find((s) => s.chat === ADMIN)!.text;
+    expect(draft).toContain("Hola Daniel, la entrevista se pasa a las 18:00");
+    expect(draft).toContain("+34642301921");
+
+    llm.calls.length = 0;
+    await fromPaco("Envía", 11);
+    // Recordó la conversación anterior (memoria) y vio el envío pendiente.
+    expect(llm.calls[0]!.history).toBeGreaterThan(2);
+    expect(llm.calls[0]!.system).toContain("HAY UN MENSAJE PREPARADO SIN ENVIAR");
+    expect(waSend).toHaveBeenCalledTimes(1);
+    const [, , payload] = waSend.mock.calls[0] as unknown as [number, string, { to: string; message: string }];
+    expect(payload.to.replace(/\D/g, "")).toBe("34642301921");
+    expect(payload.message).toContain("la entrevista se pasa a las 18:00");
+
+    const hist = await db.select().from(messagesTable)
+      .where(and(eq(messagesTable.orgId, orgId), eq(messagesTable.externalId, "34642301921")));
+    expect(hist.some((h) => h.direction === "outbound" && h.content.includes("18:00"))).toBe(true);
+  });
+
+  it("sin confirmación de Paco NO se envía aunque la IA lo intente", async () => {
+    waSend.mockClear();
+    // Prepara un mensaje y la IA intenta enviarlo en un mensaje que no es una confirmación.
+    await fromPaco("Dile a Daniel que la entrevista se pasa a las 18", 12);
+    await fromPaco("Mándaselo ya a Maicol también y cambia la hora", 13);
+    expect(waSend).not.toHaveBeenCalled();
   });
 });
