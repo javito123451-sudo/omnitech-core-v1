@@ -14,7 +14,7 @@
  */
 
 import {
-  pgTable, serial, integer, text, timestamp, boolean, jsonb, index, primaryKey,
+  pgTable, serial, integer, text, timestamp, boolean, jsonb, index, uniqueIndex, primaryKey,
 } from "drizzle-orm/pg-core";
 import { organizationsTable, usersTable } from "./organizations";
 import { clientsTable } from "./clients";
@@ -24,8 +24,32 @@ export const workTeamsTable = pgTable("work_teams", {
   orgId:     integer("org_id").notNull().references(() => organizationsTable.id, { onDelete: "cascade" }),
   name:      text("name").notNull(),
   color:     text("color").notNull().default("#3b82f6"),
+  // Grupo de Telegram del equipo (avisos de asignación). Se vincula con un
+  // código de un solo uso que el bot del workspace recibe por /vincular o /start.
+  telegramChatId:            text("telegram_chat_id"),
+  telegramChatTitle:         text("telegram_chat_title"),
+  telegramLinkedAt:          timestamp("telegram_linked_at", { withTimezone: true }),
+  telegramLinkCode:          text("telegram_link_code"),
+  telegramLinkCodeExpiresAt: timestamp("telegram_link_code_expires_at", { withTimezone: true }),
   createdAt: timestamp("created_at").notNull().defaultNow(),
-}, (t) => [index("idx_work_teams_org").on(t.orgId)]);
+}, (t) => [
+  index("idx_work_teams_org").on(t.orgId),
+  uniqueIndex("uq_work_teams_telegram_link_code").on(t.telegramLinkCode),
+]);
+
+/**
+ * Chat de Telegram donde el responsable del workspace recibe los avisos de
+ * Omni Trabajos que no son de un equipo (p. ej. «trabajo completado»).
+ */
+export const workNotifySettingsTable = pgTable("work_notify_settings", {
+  orgId:                     integer("org_id").primaryKey().references(() => organizationsTable.id, { onDelete: "cascade" }),
+  adminChatId:               text("admin_chat_id"),
+  adminChatTitle:            text("admin_chat_title"),
+  adminLinkedAt:             timestamp("admin_linked_at", { withTimezone: true }),
+  adminLinkCode:             text("admin_link_code"),
+  adminLinkCodeExpiresAt:    timestamp("admin_link_code_expires_at", { withTimezone: true }),
+  updatedAt:                 timestamp("updated_at").notNull().defaultNow(),
+}, (t) => [uniqueIndex("uq_work_notify_admin_link_code").on(t.adminLinkCode)]);
 
 export const workTeamMembersTable = pgTable("work_team_members", {
   teamId: integer("team_id").notNull().references(() => workTeamsTable.id, { onDelete: "cascade" }),

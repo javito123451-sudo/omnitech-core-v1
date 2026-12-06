@@ -54,7 +54,14 @@ export interface WorkOrderDetail {
   team: WorkTeamLite | null;
   checklists: Checklist[]; attachments: Attachment[]; activity: Activity[];
 }
-export interface WorkTeam { id: number; name: string; color: string; members: { userId: number; name: string | null; email: string }[] }
+export interface TelegramLinkState { linked: boolean; chatTitle: string | null; linkedAt: string | null; pendingCode: string | null }
+export interface WorkTeam {
+  id: number; name: string; color: string;
+  members: { userId: number; name: string | null; email: string }[];
+  telegram: TelegramLinkState;
+}
+export interface TelegramStatus { botConfigured: boolean; botUsername: string | null; admin: TelegramLinkState }
+export interface TelegramLink { code: string; expiresAt: string; botUsername: string | null; command: string; url: string | null }
 export interface OrgMemberLite { userId: number; name: string | null; email: string; role: string }
 export interface ClientLite { id: number; name: string; phone: string | null; email: string | null }
 
@@ -75,6 +82,9 @@ const ERROR_MESSAGES: Record<string, string> = {
   invalid_members: "Algún miembro no pertenece a este workspace.",
   not_found: "No se encontró (puede haberse eliminado o no estar asignado a tu equipo).",
   permission_denied: "No tienes permiso para esta acción.",
+  telegram_not_configured: "Primero conecta el bot de Telegram en Integraciones → Telegram.",
+  telegram_not_linked: "Este chat todavía no está vinculado.",
+  telegram_send_failed: "Telegram no aceptó el mensaje. Comprueba que el bot sigue en el grupo.",
   module_disabled: "El módulo Omni Trabajos no está activado en tu workspace.",
 };
 
@@ -204,6 +214,29 @@ export const useCreateTeam = () => useTrabajosMutation((b: { name: string; color
 export const useUpdateTeam = () => useTrabajosMutation((a: { id: number; name?: string; color?: string; memberIds?: number[] }) =>
   request<unknown>(`/teams/${a.id}`, { method: "PATCH", body: json({ name: a.name, color: a.color, memberIds: a.memberIds }) }));
 export const useDeleteTeam = () => useTrabajosMutation((id: number) => request<unknown>(`/teams/${id}`, { method: "DELETE" }));
+
+// ── Telegram ─────────────────────────────────────────────────────────────────
+
+/** Estado del bot y del chat de avisos del responsable. Se refresca rápido mientras se vincula. */
+export function useTelegramStatus(enabled: boolean, polling = false) {
+  const orgId = useOrgId();
+  return useQuery({
+    queryKey: [KEY, orgId, "telegram-status"],
+    queryFn: () => request<TelegramStatus>("/telegram/status"),
+    enabled: enabled && orgId !== null,
+    refetchInterval: polling ? 3000 : false,
+  });
+}
+export function useWorkTeamsPolling(polling: boolean) {
+  const orgId = useOrgId();
+  return useQuery({ queryKey: [KEY, orgId, "teams"], queryFn: () => request<WorkTeam[]>("/teams"), enabled: orgId !== null, refetchInterval: polling ? 3000 : false });
+}
+export const useLinkTeamTelegram = () => useTrabajosMutation((teamId: number) => request<TelegramLink>(`/teams/${teamId}/telegram/link`, { method: "POST" }));
+export const useUnlinkTeamTelegram = () => useTrabajosMutation((teamId: number) => request<unknown>(`/teams/${teamId}/telegram`, { method: "DELETE" }));
+export const useTestTeamTelegram = () => useTrabajosMutation((teamId: number) => request<unknown>(`/teams/${teamId}/telegram/test`, { method: "POST" }));
+export const useLinkAdminTelegram = () => useTrabajosMutation((_: void) => request<TelegramLink>("/telegram/admin/link", { method: "POST" }));
+export const useUnlinkAdminTelegram = () => useTrabajosMutation((_: void) => request<unknown>("/telegram/admin", { method: "DELETE" }));
+export const useTestAdminTelegram = () => useTrabajosMutation((_: void) => request<unknown>("/telegram/admin/test", { method: "POST" }));
 
 // ── Utilidades de formato ────────────────────────────────────────────────────
 

@@ -155,6 +155,13 @@
       "when": 1796483824830,
       "tag": "0021_meta_ad_leads",
       "breakpoints": true
+    },
+    {
+      "idx": 22,
+      "version": "7",
+      "when": 1796595408796,
+      "tag": "0022_trabajos_telegram",
+      "breakpoints": true
     }
   ]
 }

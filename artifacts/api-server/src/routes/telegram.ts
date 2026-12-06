@@ -8,6 +8,7 @@ import {
 import { eq, and, desc, asc, isNotNull, isNull, ne, ilike, gte, inArray } from "drizzle-orm";
 import { decryptCredentials, logIntegrationEvent } from "../utils/integrationCreds";
 import { transcribeAudio } from "../utils/transcribeAudio";
+import { handleTrabajosTelegramMessage } from "../services/trabajosTelegram";
 import { pauseAutopilotOnReply } from "../utils/autopilotPause";
 // OmniSeller Fase 5 — PASO 12/14: rama ADITIVA y aislada, añadida a este
 // archivo en vez de crear un segundo webhook de Telegram (un bot solo puede
@@ -46,7 +47,7 @@ interface TgAudio   { file_id: string; duration: number; mime_type?: string; fil
 interface TgMessage {
   message_id: number;
   from?:      TgUser;
-  chat:       { id: number };
+  chat:       { id: number; type?: string; title?: string; first_name?: string; username?: string };
   text?:      string;
   voice?:     TgAudio; // voice note (OGG/OPUS)
   audio?:     TgAudio; // audio file
@@ -1369,6 +1370,14 @@ telegramWebhookRouter.post("/webhook/:secret", (req, res) => {
 
       const msg = update.message;
       if (!msg) return;
+
+      // ── Omni Trabajos: vinculación de grupos/admin y grupos fuera del CRM ──
+      try {
+        if (await handleTrabajosTelegramMessage(conn.orgId, msg)) return;
+      } catch (err) {
+        console.error("[Telegram Webhook] Omni Trabajos handler error:", err);
+        if (msg.chat.type === "group" || msg.chat.type === "supergroup") return;
+      }
 
       // ── Text message → standard CRM pipeline ───────────────────────────────
       if (msg.text?.trim()) {

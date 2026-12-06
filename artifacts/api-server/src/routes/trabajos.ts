@@ -24,6 +24,11 @@ import {
 import { and, asc, desc, eq, gte, ilike, inArray, lte, or, sql, type SQL } from "drizzle-orm";
 import { requirePermission, hasPermission } from "../middlewares/permissions";
 import { logAudit } from "../utils/auditLogger";
+import {
+  notifyWork, buildWorkNotifyMessage, sendTelegramHtml, getBotUsername, getOrgTelegramToken,
+  createTeamLinkCode, createAdminLinkCode, type WorkNotifyEvent,
+} from "../services/trabajosTelegram";
+import { workNotifySettingsTable } from "@workspace/db";
 
 export const trabajosRouter = Router();
 
@@ -171,7 +176,17 @@ trabajosRouter.get("/teams", requirePermission("trabajos.write"), async (req, re
         .innerJoin(usersTable, eq(workTeamMembersTable.userId, usersTable.id))
         .where(inArray(workTeamMembersTable.teamId, ids))
     : [];
-  res.json(teams.map((t) => ({ ...t, members: members.filter((m) => m.teamId === t.id).map(({ teamId: _t, ...m }) => m) })));
+  const now = Date.now();
+  res.json(teams.map((t) => ({
+    id: t.id, orgId: t.orgId, name: t.name, color: t.color, createdAt: t.createdAt,
+    telegram: {
+      linked: !!t.telegramChatId,
+      chatTitle: t.telegramChatTitle,
+      linkedAt: t.telegramLinkedAt,
+      pendingCode: t.telegramLinkCode && t.telegramLinkCodeExpiresAt && t.telegramLinkCodeExpiresAt.getTime() > now ? t.telegramLinkCode : null,
+    },
+    members: members.filter((m) => m.teamId === t.id).map(({ teamId: _t, ...m }) => m),
+  })));
 });
 
 /** Personas del workspace asignables a equipos. */
@@ -234,6 +249,86 @@ trabajosRouter.delete("/teams/:id", requirePermission("trabajos.write"), async (
   const id = toInt(req.params["id"]);
   if (!id || !(await teamBelongsToOrg(orgId, id))) { res.status(404).json({ error: "team_not_found" }); return; }
   await db.delete(workTeamsTable).where(eq(workTeamsTable.id, id));
+  res.json({ ok: true });
+});
+
+// ── Telegram: vinculación de grupos de equipo y chat del responsable ─────────
+
+trabajosRouter.get("/telegram/status", requirePermission("trabajos.write"), async (req, res) => {
+  const orgId = req.orgId!;
+  const token = await getOrgTelegramToken(orgId);
+  const botUsername = token ? await getBotUsername(orgId) : null;
+  const [s] = await db.select().from(workNotifySettingsTable).where(eq(workNotifySettingsTable.orgId, orgId));
+  const now = Date.now();
+  res.json({
+    botConfigured: !!token,
+    botUsername,
+    admin: {
+      linked: !!s?.adminChatId,
+      chatTitle: s?.adminChatTitle ?? null,
+      linkedAt: s?.adminLinkedAt ?? null,
+      pendingCode: s?.adminLinkCode && s.adminLinkCodeExpiresAt && s.adminLinkCodeExpiresAt.getTime() > now ? s.adminLinkCode : null,
+    },
+  });
+});
+
+async function linkPayload(orgId: number, code: string, expiresAt: Date, kind: "group" | "private") {
+  const botUsername = await getBotUsername(orgId);
+  return {
+    code, expiresAt, botUsername,
+    command: `/vincular ${code}`,
+    url: botUsername ? `https://t.me/${botUsername}?${kind === "group" ? "startgroup" : "start"}=${code}` : null,
+  };
+}
+
+trabajosRouter.post("/teams/:id/telegram/link", requirePermission("trabajos.write"), async (req, res) => {
+  const orgId = req.orgId!;
+  const id = toInt(req.params["id"]);
+  if (!id || !(await teamBelongsToOrg(orgId, id))) { res.status(404).json({ error: "team_not_found" }); return; }
+  if (!(await getOrgTelegramToken(orgId))) { res.status(409).json({ error: "telegram_not_configured" }); return; }
+  const { code, expiresAt } = await createTeamLinkCode(id);
+  res.json(await linkPayload(orgId, code, expiresAt, "group"));
+});
+
+trabajosRouter.delete("/teams/:id/telegram", requirePermission("trabajos.write"), async (req, res) => {
+  const orgId = req.orgId!;
+  const id = toInt(req.params["id"]);
+  if (!id || !(await teamBelongsToOrg(orgId, id))) { res.status(404).json({ error: "team_not_found" }); return; }
+  await db.update(workTeamsTable).set({ telegramChatId: null, telegramChatTitle: null, telegramLinkedAt: null, telegramLinkCode: null, telegramLinkCodeExpiresAt: null })
+    .where(eq(workTeamsTable.id, id));
+  res.json({ ok: true });
+});
+
+trabajosRouter.post("/teams/:id/telegram/test", requirePermission("trabajos.write"), async (req, res) => {
+  const orgId = req.orgId!;
+  const id = toInt(req.params["id"]);
+  const [team] = id ? await db.select().from(workTeamsTable).where(and(eq(workTeamsTable.id, id), eq(workTeamsTable.orgId, orgId))) : [];
+  if (!team) { res.status(404).json({ error: "team_not_found" }); return; }
+  if (!team.telegramChatId) { res.status(409).json({ error: "telegram_not_linked" }); return; }
+  const r = await sendTelegramHtml(orgId, team.telegramChatId, `🔔 Prueba de avisos de Omni Trabajos para <b>${team.name.replace(/[<>&]/g, "")}</b>. ¡Funciona!`, `trabajos: prueba ${team.name}`);
+  if (!r.ok) { res.status(502).json({ error: "telegram_send_failed", detail: r.error }); return; }
+  res.json({ ok: true });
+});
+
+trabajosRouter.post("/telegram/admin/link", requirePermission("trabajos.write"), async (req, res) => {
+  const orgId = req.orgId!;
+  if (!(await getOrgTelegramToken(orgId))) { res.status(409).json({ error: "telegram_not_configured" }); return; }
+  const { code, expiresAt } = await createAdminLinkCode(orgId);
+  res.json(await linkPayload(orgId, code, expiresAt, "private"));
+});
+
+trabajosRouter.delete("/telegram/admin", requirePermission("trabajos.write"), async (req, res) => {
+  await db.update(workNotifySettingsTable).set({ adminChatId: null, adminChatTitle: null, adminLinkedAt: null, adminLinkCode: null, adminLinkCodeExpiresAt: null, updatedAt: new Date() })
+    .where(eq(workNotifySettingsTable.orgId, req.orgId!));
+  res.json({ ok: true });
+});
+
+trabajosRouter.post("/telegram/admin/test", requirePermission("trabajos.write"), async (req, res) => {
+  const orgId = req.orgId!;
+  const [s] = await db.select().from(workNotifySettingsTable).where(eq(workNotifySettingsTable.orgId, orgId));
+  if (!s?.adminChatId) { res.status(409).json({ error: "telegram_not_linked" }); return; }
+  const r = await sendTelegramHtml(orgId, s.adminChatId, "🔔 Prueba: aquí recibirás los trabajos completados.", "trabajos: prueba admin");
+  if (!r.ok) { res.status(502).json({ error: "telegram_send_failed", detail: r.error }); return; }
   res.json({ ok: true });
 });
 
@@ -409,6 +504,7 @@ trabajosRouter.post("/orders", requirePermission("trabajos.write"), async (req, 
   });
 
   await logAudit({ actorClerkId: req.clerkUserId!, action: "work_order_created", resource: "work_order", resourceId: String(order.id), orgId, details: { title }, req });
+  if (order.assignedTeamId) void notifyWork(orgId, [{ kind: "assigned", orderId: order.id, teamId: order.assignedTeamId }]);
   res.status(201).json(order);
 });
 
@@ -489,6 +585,24 @@ trabajosRouter.patch("/orders/:id", requirePermission("trabajos.execute"), async
     }
     return u!;
   });
+
+  // Avisos por Telegram (tras el commit; nunca bloquean la respuesta).
+  const notes: WorkNotifyEvent[] = [];
+  const oldTeam = order.assignedTeamId, newTeam = updated.assignedTeamId;
+  const becameCancelled = updated.status === "cancelado" && order.status !== "cancelado";
+  if (oldTeam !== newTeam) {
+    if (oldTeam && !becameCancelled) {
+      const [nt] = newTeam ? await db.select({ name: workTeamsTable.name }).from(workTeamsTable).where(eq(workTeamsTable.id, newTeam)) : [];
+      notes.push({ kind: "unassigned", orderId: order.id, teamId: oldTeam, newTeamName: nt?.name ?? null });
+    }
+    if (newTeam && !becameCancelled && updated.status !== "completado") notes.push({ kind: "assigned", orderId: order.id, teamId: newTeam });
+  } else if (newTeam && !becameCancelled && (order.scheduledAt?.getTime() ?? null) !== (updated.scheduledAt?.getTime() ?? null)) {
+    notes.push({ kind: "rescheduled", orderId: order.id, teamId: newTeam, from: order.scheduledAt });
+  }
+  if (becameCancelled && (oldTeam ?? newTeam)) notes.push({ kind: "cancelled", orderId: order.id, teamId: (oldTeam ?? newTeam)! });
+  if (updated.status === "completado" && order.status !== "completado") notes.push({ kind: "completed", orderId: order.id, byUserId: req.userId ?? null });
+  void notifyWork(orgId, notes);
+
   res.json(updated);
 });
 
@@ -496,7 +610,12 @@ trabajosRouter.delete("/orders/:id", requirePermission("trabajos.write"), async 
   const id = toInt(req.params["id"]);
   const order = id ? await loadVisibleOrder(req, id) : null;
   if (!order) { res.status(404).json({ error: "not_found" }); return; }
+  // Si el equipo tenía el trabajo pendiente, se le avisa como cancelado (el texto se
+  // prepara antes de borrar la ficha).
+  const pendingForTeam = order.assignedTeamId && !["completado", "cancelado"].includes(order.status);
+  const cancelMsg = pendingForTeam ? await buildWorkNotifyMessage(req.orgId!, { kind: "cancelled", orderId: order.id, teamId: order.assignedTeamId! }).catch(() => null) : null;
   await db.delete(workOrdersTable).where(eq(workOrdersTable.id, order.id));
+  if (cancelMsg) void sendTelegramHtml(req.orgId!, cancelMsg.chatId, cancelMsg.html, cancelMsg.summary).catch(() => {});
   await logAudit({ actorClerkId: req.clerkUserId!, action: "work_order_deleted", resource: "work_order", resourceId: String(order.id), orgId: req.orgId!, details: { title: order.title }, req });
   res.json({ ok: true });
 });
