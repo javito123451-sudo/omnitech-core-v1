@@ -14,6 +14,7 @@
 import { db, appointmentsTable, avaConversationStateTable, messagesTable } from "@workspace/db";
 import { and, asc, desc, eq, gte, ilike, inArray, lt, sql } from "drizzle-orm";
 import { getProviderSingleton, type Message, type ToolDefinition } from "../ai/types";
+import { lastInboundAt, isInsideWindow, describeLast } from "./deliveryFailures";
 import { INTERVIEW_TITLES, roleFromTitle } from "./recruitmentMode";
 
 export function isAdminChat(chatId: number | string): boolean {
@@ -100,6 +101,7 @@ async function cancelInterview(orgId: number, id: number): Promise<string> {
 // Se guarda en ava_conversation_state (canal telegram, su chat_id, modo
 // "admin"): los últimos mensajes y el envío pendiente de confirmar.
 const HISTORY_MAX = 12;
+const PENDING_TTL_MS = 30 * 60 * 1000;
 type Turn = { role: "user" | "assistant"; content: string };
 interface PendingSend { phone: string; name: string | null; appointmentId: number | null; text: string; createdAt: string }
 
@@ -155,6 +157,9 @@ export function isSendConfirmation(text: string): boolean {
 }
 
 async function prepareMessage(orgId: number, chatId: string, args: Record<string, unknown>): Promise<string> {
+  // Un borrador nuevo sustituye SIEMPRE al anterior: un "envía" nunca debe
+  // mandar un borrador viejo de otro candidato.
+  await saveAdminState(orgId, chatId, { pendingSend: null });
   const text = String(args["text"] ?? "").trim();
   if (!text) return JSON.stringify({ error: "Falta el texto del mensaje." });
   const { match, options } = await findCandidate(orgId, args);
@@ -171,6 +176,18 @@ async function prepareMessage(orgId: number, chatId: string, args: Record<string
     .limit(1);
   if (conv?.channel !== "whatsapp") return JSON.stringify({ error: "Ese candidato no escribió por WhatsApp; no puedo enviarle desde aquí." });
 
+  // Ventana de 24 h de WhatsApp: fuera de ella Meta acepta el envío pero NO
+  // lo entrega (pasó el 06/12 con Antonio). Se avisa antes de ofrecerlo.
+  const last = await lastInboundAt(orgId, match.guestPhone);
+  if (!isInsideWindow(last)) {
+    return JSON.stringify({
+      success: false,
+      outsideWindow: true,
+      draft: text,
+      message: `NO se puede enviar desde AVA: ${match.guestName ?? "el candidato"} ${describeLast(last)} y WhatsApp solo entrega mensajes libres en las 24 h siguientes a su último mensaje. Dale a Paco el borrador para que se lo mande él desde su móvil al +${match.guestPhone}, y NO le preguntes si lo envías.`,
+    });
+  }
+
   const pending: PendingSend = { phone: match.guestPhone, name: match.guestName, appointmentId: match.id, text, createdAt: new Date().toISOString() };
   await saveAdminState(orgId, chatId, { pendingSend: pending });
   return JSON.stringify({
@@ -183,9 +200,19 @@ async function prepareMessage(orgId: number, chatId: string, args: Record<string
 async function sendPending(orgId: number, chatId: string, userText: string): Promise<string> {
   const { pending } = await loadAdminState(orgId, chatId);
   if (!pending) return JSON.stringify({ error: "No hay ningún mensaje preparado. Prepara primero el mensaje con prepare_message_to_candidate." });
+  // Los borradores caducan a los 30 min.
+  if (Date.now() - new Date(pending.createdAt).getTime() > PENDING_TTL_MS) {
+    await saveAdminState(orgId, chatId, { pendingSend: null });
+    return JSON.stringify({ error: "El borrador ha caducado (más de 30 min). Pregunta a Paco si quiere prepararlo de nuevo." });
+  }
   // Doble seguro: el envío solo se hace si el mensaje ACTUAL de Paco es una confirmación.
   if (!isSendConfirmation(userText)) {
     return JSON.stringify({ error: "Paco no ha confirmado el envío en este mensaje. Pregúntale si lo envías." });
+  }
+  // Puede haber pasado tiempo desde el borrador: se comprueba otra vez.
+  if (!isInsideWindow(await lastInboundAt(orgId, pending.phone))) {
+    await saveAdminState(orgId, chatId, { pendingSend: null });
+    return JSON.stringify({ success: false, message: `Ya no se puede enviar: han pasado más de 24 h desde el último mensaje de ${pending.name ?? "el candidato"}. Que Paco se lo mande desde su móvil al +${pending.phone}.` });
   }
   const { sendAutoReply } = await import("../routes/whatsapp");
   const ok = await sendAutoReply(orgId, pending.phone, pending.text).catch(() => false);
@@ -258,6 +285,7 @@ const SYSTEM = `Eres AVA hablando con Paco, tu jefe, por Telegram. Él gestiona 
 - Si pide anular una entrevista, llama a cancel_interview con su número y confirma.
 - Si quiere responder o escribir a un candidato (o te pega un mensaje de un candidato para contestarle): redacta la respuesta y llama a prepare_message_to_candidate con el número de entrevista o el nombre. Enseña el borrador y pregunta "¿Lo envío?". Si no sabes a qué candidato, pregúntaselo.
 - Solo cuando Paco confirme (envía, sí, mándalo…), llama a send_pending_message. Nunca digas que algo está enviado si la herramienta no devolvió success:true.
+- Si prepare_message_to_candidate devuelve outsideWindow, explícale a Paco que WhatsApp no lo entregaría y dale el texto para que lo mande él.
 - Si pide cambios en el borrador, vuelve a llamar a prepare_message_to_candidate con el texto nuevo.
 - No puedes hacer nada más fuera de esto: si te pide otra cosa, dile con claridad qué sí puedes hacer.
 - Contesta breve, en español y tuteando. Recuerda lo que Paco te ha dicho en esta conversación.`;
@@ -277,7 +305,7 @@ export async function handleAdminMessage(
   if (!process.env["OPENAI_API_KEY"]) return fallback();
 
   const { history, pending } = await loadAdminState(orgId, chatId).catch(() => ({ history: [] as Turn[], pending: null }));
-  const pendingNote = pending
+  const pendingNote = pending && Date.now() - new Date(pending.createdAt).getTime() <= PENDING_TTL_MS
     ? `\n\nHAY UN MENSAJE PREPARADO SIN ENVIAR para ${pending.name ?? "un candidato"} (+${pending.phone}): "${pending.text}". Si Paco confirma, llama a send_pending_message.`
     : "";
 

@@ -43,6 +43,7 @@ import { processOutreachEvent } from "../outreach/webhooks/eventProcessor";
 import { correlateInboundContact } from "../outreach/webhooks/inboundCorrelation";
 // Modo reclutamiento (candidatos a ayudante de montador) — convive con el
 // modo comercial en el mismo número. Ver recruitment/recruitmentMode.ts.
+import { notifyFailedDelivery } from "../recruitment/deliveryFailures";
 import { resolveConversation, buildRecruitmentSystemPrompt, type RecruitmentRole, guardRecruitmentToolCall, alreadyProcessedInbound, type AvaMode } from "../recruitment/recruitmentMode";
 import { metaGraphBase } from "../utils/metaGraph";
 
@@ -71,7 +72,7 @@ interface MetaWebhookPayload {
           image?: { id: string; mime_type?: string; caption?: string };
           document?: { id: string; mime_type?: string; filename?: string };
         }>;
-        statuses?: Array<{ id: string; status: string; timestamp: string; recipient_id: string }>;
+        statuses?: Array<{ id: string; status: string; timestamp: string; recipient_id: string; errors?: Array<{ code?: number; title?: string }> }>;
       };
     }>;
   }>;
@@ -1125,6 +1126,12 @@ whatsappWebhookRouter.post("/webhook", (req, res) => {
 
         // ── Status updates (delivered, read, failed, sent) ──────────────────
         for (const status of value.statuses ?? []) {
+          // Reclutamiento: si un mensaje a un candidato falla (p. ej. fuera
+          // de la ventana de 24 h), avisar a Paco por Telegram.
+          if (status.status === "failed" && status.recipient_id) {
+            void notifyFailedDelivery(status.recipient_id, status.errors?.[0]?.code ?? null)
+              .catch((err) => console.error("[WhatsApp Webhook] Aviso de entrega fallida:", err));
+          }
           logIntegrationEvent({
             orgId:           auditOrgId,
             integrationSlug: "whatsapp",
