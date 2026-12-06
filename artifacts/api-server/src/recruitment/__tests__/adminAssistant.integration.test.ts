@@ -3,7 +3,7 @@
 // trataba como cliente y respondía "no tienes citas"). Postgres real; el LLM
 // está guionizado y Telegram simulado.
 import { describe, it, expect, beforeAll, afterAll, vi } from "vitest";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 
 const llm = vi.hoisted(() => ({ calls: [] as Array<{ system: string; tools: string[]; history: number }> }));
 const waSend = vi.hoisted(() => vi.fn(async () => ({ success: true, providerId: "wamid.x" })));
@@ -22,6 +22,7 @@ vi.mock("../../ai/types", async (orig) => {
         const userText = String(last.content).toLowerCase();
         if (userText.startsWith("dile a daniel")) return call("prepare_message_to_candidate", { name: "Daniel", text: "Hola Daniel, la entrevista se pasa a las 18:00. ¡Nos vemos!" });
         if (userText.startsWith("mándaselo ya a maicol")) return call("send_pending_message", {});
+        if (userText.startsWith("dile a antonio")) return call("prepare_message_to_candidate", { name: "Antonio", text: "Hola Antonio, disculpa el retraso." });
         if (userText === "envía") return call("send_pending_message", {});
         return call("list_interviews", { scope: "proximas" });
       },
@@ -73,10 +74,17 @@ describe.skipIf(!hasRealDb)("AVA modo Paco — agenda ordenada", () => {
       { orgId, integrationSlug: "telegram", status: "active", credentialsEnc: encryptCredentials({ botToken: "T" }) },
       { orgId, integrationSlug: "whatsapp", status: "active", credentialsEnc: encryptCredentials({ phoneNumberId: `PN-${Date.now()}`, accessToken: "x" }) },
     ]);
-    // Daniel y Maicol hablaron por WhatsApp (modo reclutamiento).
+    // Daniel escribió hace 2 h (dentro de la ventana de 24 h). Antonio hace 4 días.
+    await db.insert(messagesTable).values([
+      { orgId, clientId: null, externalId: "34642301921", externalName: "Daniel", content: "Ok gracias", direction: "inbound", channel: "whatsapp", status: "received", createdAt: h(-2) },
+      { orgId, clientId: null, externalId: "34695356365", externalName: "Antonio", content: "Muchas gracias", direction: "inbound", channel: "whatsapp", status: "received", createdAt: h(-96) },
+    ]);
+    await db.insert(appointmentsTable).values({ orgId, title: "Entrevista comercial", type: "interview", status: "pending", clientId: null, guestName: "Antonio", guestPhone: "34695356365", startTime: h(-48), endTime: h(-47.5) });
+    // Daniel, Maicol y Antonio hablaron por WhatsApp (modo reclutamiento).
     await db.insert(avaConversationStateTable).values([
       { orgId, channel: "whatsapp", externalId: "34642301921", mode: "recruitment", data: { role: "montador" } },
       { orgId, channel: "whatsapp", externalId: "34742011918", mode: "recruitment", data: { role: "montador" } },
+      { orgId, channel: "whatsapp", externalId: "34695356365", mode: "recruitment", data: { role: "comercial", candidate: { name: "Antonio" } } },
     ]);
     const base = { orgId, title: "Entrevista ayudante montador", type: "interview", status: "pending", clientId: null };
     // Insertadas desordenadas a propósito; una pasada y una anulada no deben salir.
@@ -159,5 +167,36 @@ describe.skipIf(!hasRealDb)("AVA modo Paco — agenda ordenada", () => {
     await fromPaco("Dile a Daniel que la entrevista se pasa a las 18", 12);
     await fromPaco("Mándaselo ya a Maicol también y cambia la hora", 13);
     expect(waSend).not.toHaveBeenCalled();
+  });
+
+  it("fuera de la ventana de 24 h: AVA NO ofrece enviar y da el texto para que lo mande Paco", async () => {
+    // Queda un borrador pendiente para Daniel del test anterior: no debe salir.
+    sent.length = 0; waSend.mockClear();
+    await fromPaco("Dile a Antonio que le llamamos la semana que viene", 20);
+    await fromPaco("Envía", 21);
+    expect(waSend).not.toHaveBeenCalled();
+    const replies = sent.filter((s) => s.chat === ADMIN).map((s) => s.text).join("\n");
+    expect(replies).toContain("outsideWindow");
+    expect(replies).toContain("+34695356365");
+  });
+
+  it("un borrador caducado (> 30 min) no se envía", async () => {
+    waSend.mockClear();
+    await fromPaco("Dile a Daniel que la entrevista se pasa a las 18", 30);
+    await db.execute(sql`UPDATE ava_conversation_state SET data = jsonb_set(data, '{pendingSend,createdAt}', to_jsonb((now() - interval '31 minutes')::text)) WHERE org_id = ${orgId} AND external_id = ${ADMIN}`);
+    await fromPaco("Envía", 31);
+    expect(waSend).not.toHaveBeenCalled();
+  });
+
+  it("estado 'failed' de Meta para un candidato → aviso a Paco por Telegram", async () => {
+    const { notifyFailedDelivery } = await import("../deliveryFailures");
+    sent.length = 0;
+    expect(await notifyFailedDelivery("34695356365", 131047)).toBe(true);
+    const alert = sent.find((s) => s.chat === ADMIN)!.text;
+    expect(alert).toContain("NO se ha entregado");
+    expect(alert).toContain("Antonio");
+    expect(alert).toContain("24 h");
+    // Un número que no es candidato no genera aviso.
+    expect(await notifyFailedDelivery("34999999999", 131047)).toBe(false);
   });
 });
