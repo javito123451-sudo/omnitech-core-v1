@@ -1,0 +1,64 @@
+// Omni Trabajos: vinculación de grupos de Telegram desde la pestaña Equipos.
+import { describe, it, expect, vi, beforeEach } from "vitest";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+
+vi.mock("wouter", () => ({ Link: ({ href, children, ...p }: any) => <a href={href} {...p}>{children}</a> }));
+vi.mock("@/lib/orgContext", () => ({ useOrg: () => ({ org: { id: 1, role: "admin" }, loading: false, hasPermission: () => true }) }));
+const toast = vi.hoisted(() => vi.fn());
+vi.mock("@/hooks/use-toast", () => ({ useToast: () => ({ toast }) }));
+
+const state = vi.hoisted(() => ({ botConfigured: true, teamLinked: false, calls: [] as string[] }));
+
+vi.mock("@/lib/authFetch", () => ({
+  authFetch: async (url: string, init: RequestInit = {}) => {
+    const path = url.replace(/^.*\/api\/trabajos/, "");
+    const method = init.method ?? "GET";
+    state.calls.push(`${method} ${path}`);
+    const json = (d: unknown, status = 200) => new Response(JSON.stringify(d), { status, headers: { "content-type": "application/json" } });
+    const none = { linked: false, chatTitle: null, linkedAt: null, pendingCode: null };
+    if (path === "/telegram/status") return json({ botConfigured: state.botConfigured, botUsername: "AvaMontajesBot", admin: none });
+    if (path === "/teams" && method === "GET") return json([{
+      id: 3, name: "EQUIPO JAVY", color: "#10b981", members: [{ userId: 2, name: "Javy", email: "j@x.es" }],
+      telegram: state.teamLinked ? { linked: true, chatTitle: "Montadores Javy", linkedAt: "2026-12-06T22:00:00Z", pendingCode: null } : none,
+    }]);
+    if (path === "/teams/3/telegram/link") return json({ code: "T-AB23CD", expiresAt: "2026-12-08T22:00:00Z", botUsername: "AvaMontajesBot", command: "/vincular T-AB23CD", url: "https://t.me/AvaMontajesBot?startgroup=T-AB23CD" });
+    if (path === "/teams/3/telegram/test") return json({ ok: true });
+    return json({ ok: true });
+  },
+}));
+
+import { TeamsPanel } from "@/components/trabajos/TeamsPanel";
+
+const wrap = () => render(<QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}><TeamsPanel /></QueryClientProvider>);
+beforeEach(() => { state.botConfigured = true; state.teamLinked = false; state.calls = []; toast.mockClear(); });
+
+describe("Avisos por Telegram en Equipos", () => {
+  it("sin bot conectado manda a Integraciones y no ofrece vincular", async () => {
+    state.botConfigured = false;
+    wrap();
+    expect(await screen.findByText("Integraciones → Telegram")).toBeTruthy();
+    await screen.findByText("EQUIPO JAVY");
+    expect(screen.queryByText("Vincular grupo de Telegram")).toBeNull();
+  });
+
+  it("vincular un grupo abre el enlace startgroup, muestra el comando y detecta la vinculación", async () => {
+    wrap();
+    fireEvent.click(await screen.findByText("Vincular grupo de Telegram"));
+    const btn = await screen.findByText("Abrir Telegram y elegir el grupo");
+    expect(btn.closest("a")!.getAttribute("href")).toBe("https://t.me/AvaMontajesBot?startgroup=T-AB23CD");
+    expect(screen.getByText("/vincular T-AB23CD")).toBeTruthy();
+
+    state.teamLinked = true; // el bot recibe /start en el grupo
+    expect(await screen.findByText("¡Vinculado!", {}, { timeout: 5000 })).toBeTruthy();
+  });
+
+  it("con grupo vinculado permite enviar una prueba", async () => {
+    state.teamLinked = true;
+    wrap();
+    expect(await screen.findByText("Montadores Javy")).toBeTruthy();
+    fireEvent.click(screen.getByText("Probar"));
+    await waitFor(() => expect(state.calls).toContain("POST /teams/3/telegram/test"));
+    await waitFor(() => expect(toast).toHaveBeenCalledWith({ title: "Prueba enviada al grupo de EQUIPO JAVY" }));
+  });
+});
