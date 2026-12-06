@@ -964,7 +964,7 @@ async function processIncomingTelegramMessage(orgId: number, msg: TgMessage): Pr
     console.log(`[AVA Paco] Mensaje del administrador chat=${chatId}: "${text.slice(0, 60)}"`);
     const adminToken = await getTelegramToken(orgId);
     if (adminToken) {
-      const reply = await handleAdminMessage(orgId, text);
+      const reply = await handleAdminMessage(orgId, text, { chatId: String(chatId) });
       await tgSend(adminToken, chatId, reply);
     }
     return;
