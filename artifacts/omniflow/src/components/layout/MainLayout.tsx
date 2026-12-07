@@ -582,8 +582,9 @@ export default function MainLayout({ children }: { children: ReactNode }) {
     </div>
 
     {/* ── Ava floating assistant ──────────────────────────────────── */}
-    <AvaFloatingButton />
-    <AvaPanel />
+    {/* El técnico de campo no usa AVA (no tiene acceso al CRM). */}
+    {!isTecnico && <AvaFloatingButton />}
+    {!isTecnico && <AvaPanel />}
     </AvaProvider>
     </AceProvider>
   );
