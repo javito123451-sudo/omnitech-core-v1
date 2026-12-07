@@ -86,7 +86,28 @@ export async function getBotUsername(orgId: number): Promise<string | null> {
 
 export type SetBotResult =
   | { ok: true; username: string | null; unlinkedChats: number }
-  | { ok: false; error: "invalid_token" | "same_as_ava_bot" | "webhook_failed"; detail?: string };
+  | { ok: false; error: "invalid_token" | "same_as_ava_bot" | "bot_in_use_other_workspace" | "webhook_failed"; detail?: string };
+
+/** El id del bot es la parte del token antes de «:». */
+const botIdOf = (token: string) => token.split(":")[0] ?? "";
+const tokenFrom = (enc: string | null, keys: string[]): string | null => {
+  if (!enc) return null;
+  try { const c = decryptCredentials(enc); for (const k of keys) if (c[k]) return c[k]!; } catch { /* credencial ilegible */ }
+  return null;
+};
+
+/**
+ * ¿Ese bot ya lo usa OTRO workspace (como bot de Trabajos o de AVA)? Telegram solo
+ * admite un webhook por bot: reutilizarlo aquí dejaría sin avisos al otro workspace.
+ */
+async function botUsedByOtherWorkspace(orgId: number, botId: string): Promise<boolean> {
+  const dedicated = await db.select({ enc: workNotifySettingsTable.botTokenEnc }).from(workNotifySettingsTable)
+    .where(and(sql`${workNotifySettingsTable.orgId} <> ${orgId}`, sql`${workNotifySettingsTable.botTokenEnc} is not null`));
+  if (dedicated.some((r) => botIdOf(tokenFrom(r.enc, ["botToken"]) ?? "") === botId)) return true;
+  const ava = await db.select({ enc: orgIntegrationsTable.credentialsEnc }).from(orgIntegrationsTable)
+    .where(and(sql`${orgIntegrationsTable.orgId} <> ${orgId}`, eq(orgIntegrationsTable.integrationSlug, "telegram")));
+  return ava.some((r) => botIdOf(tokenFrom(r.enc, ["botToken", "token", "bot_token"]) ?? "") === botId);
+}
 
 /** Quita todos los chats vinculados (equipos y responsable): pertenecían al bot anterior. */
 async function clearLinkedChats(orgId: number): Promise<number> {
@@ -117,6 +138,9 @@ export async function setTrabajosBot(orgId: number, rawToken: string, publicBase
     const ava = await getMe(avaToken);
     if (ava && ava.id === me.id) return { ok: false, error: "same_as_ava_bot" };
   }
+  const envBot = process.env["TELEGRAM_BOT_TOKEN"];
+  if (envBot && botIdOf(envBot) === botIdOf(token)) return { ok: false, error: "same_as_ava_bot" };
+  if (await botUsedByOtherWorkspace(orgId, botIdOf(token))) return { ok: false, error: "bot_in_use_other_workspace" };
 
   const secret = randomBytes(24).toString("hex");
   const url = `${publicBase.replace(/\/$/, "")}/api/trabajos-bot/webhook/${secret}`;
