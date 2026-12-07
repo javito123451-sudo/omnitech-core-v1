@@ -11,6 +11,7 @@ import { runAvaCoreAsk, confirmAvaAction } from "../ava-core/engine";
 import { logAudit } from "../utils/auditLogger";
 import { AiBudgetBlockedError } from "../ai-gateway/gateway";
 import type { AvaAskRequest, AvaContextType } from "../ava-core/types";
+import { hasPermission } from "../middlewares/permissions";
 
 export const avaCoreRouter = Router();
 
@@ -22,6 +23,16 @@ avaCoreRouter.post("/ask", async (req, res) => {
 
     const requestedContext: AvaContextType | undefined =
       body.context === "super_admin" || body.context === "crm" ? body.context : undefined;
+
+    // El contexto CRM da acceso a clientes, pipeline, presupuestos y
+    // conversaciones: exige el mismo permiso que el chat de AVA (/api/chat).
+    // Sin esto, cualquier miembro del workspace (técnico, solo lectura,
+    // cliente…) podía leer el CRM a través de AVA. El contexto super_admin
+    // lo valida resolveAvaContext contra el rol de plataforma real.
+    if (requestedContext !== "super_admin" && !hasPermission(req, "ai.write")) {
+      res.status(403).json({ error: "permission_denied" });
+      return;
+    }
 
     const ctx = await resolveAvaContext(req, requestedContext);
     const response = await runAvaCoreAsk(ctx, message, body.sessionId);
@@ -55,6 +66,10 @@ avaCoreRouter.post("/ask", async (req, res) => {
 avaCoreRouter.post("/confirm", async (req, res) => {
   try {
     const { confirmToken, confirm } = req.body as { confirmToken?: string; confirm?: boolean };
+    if (!hasPermission(req, "ai.write")) {
+      res.status(403).json({ error: "permission_denied" });
+      return;
+    }
     if (!confirmToken || confirm !== true) {
       res.status(400).json({ error: "Se requiere confirmToken y confirm:true explícito." });
       return;
