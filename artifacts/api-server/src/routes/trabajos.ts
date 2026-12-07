@@ -18,6 +18,7 @@ import { Router, type Request } from "express";
 import multer from "multer";
 import {
   db, workOrdersTable, workTeamsTable, workTeamMembersTable, workOrderChecklistsTable,
+  workTechniciansTable, workTeamTechniciansTable,
   workOrderChecklistItemsTable, workOrderAttachmentsTable, workOrderActivityTable,
   clientsTable, usersTable, orgMembersTable, WORK_ORDER_STATUSES, WORK_CHECKLIST_TEMPLATES,
 } from "@workspace/db";
@@ -27,6 +28,7 @@ import { logAudit } from "../utils/auditLogger";
 import {
   notifyWork, buildWorkNotifyMessage, sendTelegramHtml, getBotUsername, getOrgTelegramToken,
   createTeamLinkCode, createAdminLinkCode, getTrabajosBot, setTrabajosBot, removeTrabajosBot, publicAppUrl,
+  createTechnicianLinkCode,
   type WorkNotifyEvent,
 } from "../services/trabajosTelegram";
 import { workNotifySettingsTable } from "@workspace/db";
@@ -75,6 +77,15 @@ function isHttpUrl(v: string): boolean {
 
 /** Equipos del usuario actual dentro de este workspace. */
 async function myTeamIds(req: Request): Promise<number[]> {
+  // Técnico sin cuenta (Mini App de Telegram): sus equipos vienen de work_team_technicians.
+  if (req.trabajosTechnicianId) {
+    const rows = await db
+      .select({ id: workTeamsTable.id })
+      .from(workTeamTechniciansTable)
+      .innerJoin(workTeamsTable, eq(workTeamTechniciansTable.teamId, workTeamsTable.id))
+      .where(and(eq(workTeamTechniciansTable.technicianId, req.trabajosTechnicianId), eq(workTeamsTable.orgId, req.orgId!)));
+    return rows.map((r) => r.id);
+  }
   if (!req.userId) return [];
   const rows = await db
     .select({ id: workTeamsTable.id })
@@ -120,8 +131,11 @@ async function orderIdForAttachment(attachmentId: number): Promise<number | null
   return r?.id ?? null;
 }
 
+/** Autor de una acción: usuario con cuenta o técnico de Telegram. */
+const actor = (req: Request) => ({ actorUserId: req.userId ?? null, actorTechnicianId: req.trabajosTechnicianId ?? null });
+
 async function logActivity(tx: Tx, req: Request, workOrderId: number, action: string, payload: Record<string, unknown> = {}) {
-  await tx.insert(workOrderActivityTable).values({ workOrderId, actorUserId: req.userId ?? null, action, payload });
+  await tx.insert(workOrderActivityTable).values({ workOrderId, ...actor(req), action, payload });
   await tx.update(workOrdersTable).set({ updatedAt: new Date() }).where(eq(workOrdersTable.id, workOrderId));
 }
 
@@ -161,6 +175,7 @@ trabajosRouter.get("/meta", requirePermission("trabajos.read"), async (req, res)
     canManage: canManage(req),
     canExecute: hasPermission(req, "trabajos.execute"),
     userId: req.userId ?? null,
+    technicianId: req.trabajosTechnicianId ?? null,
   });
 });
 
@@ -177,9 +192,16 @@ trabajosRouter.get("/teams", requirePermission("trabajos.write"), async (req, re
         .innerJoin(usersTable, eq(workTeamMembersTable.userId, usersTable.id))
         .where(inArray(workTeamMembersTable.teamId, ids))
     : [];
+  const techs = ids.length
+    ? await db.select({ teamId: workTeamTechniciansTable.teamId, id: workTechniciansTable.id, name: workTechniciansTable.name, linked: sql<boolean>`${workTechniciansTable.telegramUserId} is not null` })
+        .from(workTeamTechniciansTable)
+        .innerJoin(workTechniciansTable, eq(workTeamTechniciansTable.technicianId, workTechniciansTable.id))
+        .where(inArray(workTeamTechniciansTable.teamId, ids))
+    : [];
   const now = Date.now();
   res.json(teams.map((t) => ({
     id: t.id, orgId: t.orgId, name: t.name, color: t.color, createdAt: t.createdAt,
+    technicians: techs.filter((x) => x.teamId === t.id).map(({ teamId: _t, ...x }) => x),
     telegram: {
       linked: !!t.telegramChatId,
       chatTitle: t.telegramChatTitle,
@@ -211,6 +233,26 @@ async function validMemberIds(orgId: number, raw: unknown): Promise<number[] | n
   return rows.length === ids.length ? ids : null;
 }
 
+async function validTechnicianIds(orgId: number, raw: unknown): Promise<number[] | null> {
+  if (raw === undefined) return [];
+  if (!Array.isArray(raw)) return null;
+  const ids = [...new Set(raw.map(toInt).filter((n): n is number => n !== null))];
+  if (ids.length === 0) return [];
+  const rows = await db.select({ id: workTechniciansTable.id }).from(workTechniciansTable)
+    .where(and(eq(workTechniciansTable.orgId, orgId), inArray(workTechniciansTable.id, ids)));
+  return rows.length === ids.length ? ids : null;
+}
+
+async function validTeamIds(orgId: number, raw: unknown): Promise<number[] | null> {
+  if (raw === undefined) return [];
+  if (!Array.isArray(raw)) return null;
+  const ids = [...new Set(raw.map(toInt).filter((n): n is number => n !== null))];
+  if (ids.length === 0) return [];
+  const rows = await db.select({ id: workTeamsTable.id }).from(workTeamsTable)
+    .where(and(eq(workTeamsTable.orgId, orgId), inArray(workTeamsTable.id, ids)));
+  return rows.length === ids.length ? ids : null;
+}
+
 trabajosRouter.post("/teams", requirePermission("trabajos.write"), async (req, res) => {
   const orgId = req.orgId!;
   const name = str(req.body?.name, 80);
@@ -218,9 +260,12 @@ trabajosRouter.post("/teams", requirePermission("trabajos.write"), async (req, r
   const color = typeof req.body?.color === "string" && /^#[0-9a-fA-F]{6}$/.test(req.body.color) ? req.body.color : "#3b82f6";
   const memberIds = await validMemberIds(orgId, req.body?.memberIds);
   if (!memberIds) { res.status(400).json({ error: "invalid_members" }); return; }
+  const technicianIds = await validTechnicianIds(orgId, req.body?.technicianIds);
+  if (!technicianIds) { res.status(400).json({ error: "invalid_members" }); return; }
   const team = await db.transaction(async (tx) => {
     const [t] = await tx.insert(workTeamsTable).values({ orgId, name, color }).returning();
     if (memberIds.length) await tx.insert(workTeamMembersTable).values(memberIds.map((userId) => ({ teamId: t!.id, userId })));
+    if (technicianIds.length) await tx.insert(workTeamTechniciansTable).values(technicianIds.map((technicianId) => ({ teamId: t!.id, technicianId })));
     return t!;
   });
   res.status(201).json(team);
@@ -235,11 +280,17 @@ trabajosRouter.patch("/teams/:id", requirePermission("trabajos.write"), async (r
   const color = typeof req.body?.color === "string" && /^#[0-9a-fA-F]{6}$/.test(req.body.color) ? req.body.color : undefined;
   const memberIds = req.body?.memberIds !== undefined ? await validMemberIds(orgId, req.body.memberIds) : undefined;
   if (memberIds === null) { res.status(400).json({ error: "invalid_members" }); return; }
+  const technicianIds = req.body?.technicianIds !== undefined ? await validTechnicianIds(orgId, req.body.technicianIds) : undefined;
+  if (technicianIds === null) { res.status(400).json({ error: "invalid_members" }); return; }
   await db.transaction(async (tx) => {
     if (name || color) await tx.update(workTeamsTable).set({ ...(name ? { name } : {}), ...(color ? { color } : {}) }).where(eq(workTeamsTable.id, id));
     if (memberIds) {
       await tx.delete(workTeamMembersTable).where(eq(workTeamMembersTable.teamId, id));
       if (memberIds.length) await tx.insert(workTeamMembersTable).values(memberIds.map((userId) => ({ teamId: id, userId })));
+    }
+    if (technicianIds) {
+      await tx.delete(workTeamTechniciansTable).where(eq(workTeamTechniciansTable.teamId, id));
+      if (technicianIds.length) await tx.insert(workTeamTechniciansTable).values(technicianIds.map((technicianId) => ({ teamId: id, technicianId })));
     }
   });
   res.json({ ok: true });
@@ -350,6 +401,118 @@ trabajosRouter.post("/telegram/admin/test", requirePermission("trabajos.write"),
   res.json({ ok: true });
 });
 
+// ── Técnicos sin cuenta (Telegram) ───────────────────────────────────────────
+
+const onlyDigits = (v: string) => v.replace(/\D/g, "");
+
+/** Enlace de alta del técnico: abre el bot de Trabajos con «/start W-XXXXXX». */
+async function technicianLinkPayload(orgId: number, tech: { name: string; phone: string | null }, code: string, expiresAt: Date) {
+  const botUsername = await getBotUsername(orgId);
+  const url = botUsername ? `https://t.me/${botUsername}?start=${code}` : null;
+  const text = `Hola ${tech.name.split(" ")[0]}, para ver tus trabajos en Telegram abre este enlace y pulsa «Iniciar»: ${url ?? `(escribe /start ${code} al bot)`}`;
+  const digits = tech.phone ? onlyDigits(tech.phone) : "";
+  const waPhone = digits.length === 9 ? `34${digits}` : digits; // móvil español sin prefijo
+  return {
+    code, expiresAt, botUsername, url,
+    whatsappUrl: `https://wa.me/${waPhone}?text=${encodeURIComponent(text)}`,
+    message: text,
+  };
+}
+
+trabajosRouter.get("/technicians", requirePermission("trabajos.write"), async (req, res) => {
+  const orgId = req.orgId!;
+  const techs = await db.select().from(workTechniciansTable).where(eq(workTechniciansTable.orgId, orgId)).orderBy(asc(workTechniciansTable.name));
+  const ids = techs.map((t) => t.id);
+  const links = ids.length
+    ? await db.select({ technicianId: workTeamTechniciansTable.technicianId, teamId: workTeamsTable.id, teamName: workTeamsTable.name, color: workTeamsTable.color })
+        .from(workTeamTechniciansTable).innerJoin(workTeamsTable, eq(workTeamTechniciansTable.teamId, workTeamsTable.id))
+        .where(inArray(workTeamTechniciansTable.technicianId, ids))
+    : [];
+  const now = Date.now();
+  res.json(techs.map((t) => ({
+    id: t.id, name: t.name, phone: t.phone, active: t.active, createdAt: t.createdAt,
+    telegram: {
+      linked: !!t.telegramUserId, username: t.telegramUsername, linkedAt: t.telegramLinkedAt,
+      pendingCode: t.linkCode && t.linkCodeExpiresAt && t.linkCodeExpiresAt.getTime() > now ? t.linkCode : null,
+    },
+    teams: links.filter((l) => l.technicianId === t.id).map((l) => ({ id: l.teamId, name: l.teamName, color: l.color })),
+  })));
+});
+
+trabajosRouter.post("/technicians", requirePermission("trabajos.write"), async (req, res) => {
+  const orgId = req.orgId!;
+  const name = str(req.body?.name, 80);
+  if (!name) { res.status(400).json({ error: "name_required" }); return; }
+  const phone = str(req.body?.phone, 30);
+  const teamIds = await validTeamIds(orgId, req.body?.teamIds);
+  if (!teamIds) { res.status(404).json({ error: "team_not_found" }); return; }
+  const tech = await db.transaction(async (tx) => {
+    const [t] = await tx.insert(workTechniciansTable).values({ orgId, name, phone }).returning();
+    if (teamIds.length) await tx.insert(workTeamTechniciansTable).values(teamIds.map((teamId) => ({ teamId, technicianId: t!.id })));
+    return t!;
+  });
+  const { code, expiresAt } = await createTechnicianLinkCode(tech.id);
+  res.status(201).json({ id: tech.id, name: tech.name, phone: tech.phone, link: await technicianLinkPayload(orgId, tech, code, expiresAt) });
+});
+
+async function loadTechnician(orgId: number, raw: unknown) {
+  const id = toInt(raw);
+  if (!id) return null;
+  const [t] = await db.select().from(workTechniciansTable).where(and(eq(workTechniciansTable.id, id), eq(workTechniciansTable.orgId, orgId)));
+  return t ?? null;
+}
+
+trabajosRouter.patch("/technicians/:id", requirePermission("trabajos.write"), async (req, res) => {
+  const orgId = req.orgId!;
+  const tech = await loadTechnician(orgId, req.params["id"]);
+  if (!tech) { res.status(404).json({ error: "not_found" }); return; }
+  const b = (req.body ?? {}) as Record<string, unknown>;
+  const name = b["name"] !== undefined ? str(b["name"], 80) : undefined;
+  if (name === null) { res.status(400).json({ error: "name_required" }); return; }
+  const teamIds = b["teamIds"] !== undefined ? await validTeamIds(orgId, b["teamIds"]) : undefined;
+  if (teamIds === null) { res.status(404).json({ error: "team_not_found" }); return; }
+  await db.transaction(async (tx) => {
+    const patch: Partial<typeof workTechniciansTable.$inferInsert> = {};
+    if (name) patch.name = name;
+    if (b["phone"] !== undefined) patch.phone = str(b["phone"], 30);
+    if (typeof b["active"] === "boolean") patch.active = b["active"];
+    if (Object.keys(patch).length) await tx.update(workTechniciansTable).set(patch).where(eq(workTechniciansTable.id, tech.id));
+    if (teamIds) {
+      await tx.delete(workTeamTechniciansTable).where(eq(workTeamTechniciansTable.technicianId, tech.id));
+      if (teamIds.length) await tx.insert(workTeamTechniciansTable).values(teamIds.map((teamId) => ({ teamId, technicianId: tech.id })));
+    }
+  });
+  res.json({ ok: true });
+});
+
+/** Nuevo enlace de alta (caduca en 7 días). */
+trabajosRouter.post("/technicians/:id/link", requirePermission("trabajos.write"), async (req, res) => {
+  const orgId = req.orgId!;
+  const tech = await loadTechnician(orgId, req.params["id"]);
+  if (!tech) { res.status(404).json({ error: "not_found" }); return; }
+  if (!(await getOrgTelegramToken(orgId))) { res.status(409).json({ error: "telegram_not_configured" }); return; }
+  const { code, expiresAt } = await createTechnicianLinkCode(tech.id);
+  res.json(await technicianLinkPayload(orgId, tech, code, expiresAt));
+});
+
+/** Desvincula su Telegram (p. ej. cambió de móvil). Su sesión deja de valer al momento. */
+trabajosRouter.delete("/technicians/:id/telegram", requirePermission("trabajos.write"), async (req, res) => {
+  const orgId = req.orgId!;
+  const tech = await loadTechnician(orgId, req.params["id"]);
+  if (!tech) { res.status(404).json({ error: "not_found" }); return; }
+  await db.update(workTechniciansTable).set({ telegramUserId: null, telegramUsername: null, telegramLinkedAt: null }).where(eq(workTechniciansTable.id, tech.id));
+  res.json({ ok: true });
+});
+
+trabajosRouter.delete("/technicians/:id", requirePermission("trabajos.write"), async (req, res) => {
+  const orgId = req.orgId!;
+  const tech = await loadTechnician(orgId, req.params["id"]);
+  if (!tech) { res.status(404).json({ error: "not_found" }); return; }
+  await db.delete(workTechniciansTable).where(eq(workTechniciansTable.id, tech.id));
+  await logAudit({ actorClerkId: req.clerkUserId!, action: "work_technician_deleted", resource: "work_technician", resourceId: String(tech.id), orgId, details: { name: tech.name }, req });
+  res.json({ ok: true });
+});
+
 // ── Clientes (buscador para el alta) ─────────────────────────────────────────
 
 trabajosRouter.get("/clients", requirePermission("trabajos.write"), async (req, res) => {
@@ -448,7 +611,8 @@ trabajosRouter.get("/orders/:id", requirePermission("trabajos.read"), async (req
     .select({
       id: workOrderAttachmentsTable.id, kind: workOrderAttachmentsTable.kind, title: workOrderAttachmentsTable.title,
       url: workOrderAttachmentsTable.url, mime: workOrderAttachmentsTable.mime, sizeBytes: workOrderAttachmentsTable.sizeBytes,
-      uploadedBy: workOrderAttachmentsTable.uploadedBy, createdAt: workOrderAttachmentsTable.createdAt,
+      uploadedBy: workOrderAttachmentsTable.uploadedBy, uploadedByTechnicianId: workOrderAttachmentsTable.uploadedByTechnicianId,
+      createdAt: workOrderAttachmentsTable.createdAt,
     })
     .from(workOrderAttachmentsTable)
     .where(eq(workOrderAttachmentsTable.workOrderId, order.id))
@@ -457,10 +621,13 @@ trabajosRouter.get("/orders/:id", requirePermission("trabajos.read"), async (req
   const activity = await db
     .select({
       id: workOrderActivityTable.id, action: workOrderActivityTable.action, payload: workOrderActivityTable.payload,
-      createdAt: workOrderActivityTable.createdAt, actorName: usersTable.name, actorEmail: usersTable.email,
+      createdAt: workOrderActivityTable.createdAt,
+      actorName: sql<string | null>`coalesce(${usersTable.name}, ${workTechniciansTable.name})`,
+      actorEmail: usersTable.email,
     })
     .from(workOrderActivityTable)
     .leftJoin(usersTable, eq(workOrderActivityTable.actorUserId, usersTable.id))
+    .leftJoin(workTechniciansTable, eq(workOrderActivityTable.actorTechnicianId, workTechniciansTable.id))
     .where(eq(workOrderActivityTable.workOrderId, order.id))
     .orderBy(desc(workOrderActivityTable.createdAt))
     .limit(200);
@@ -470,7 +637,10 @@ trabajosRouter.get("/orders/:id", requirePermission("trabajos.read"), async (req
     client: client ?? null,
     team: team ?? null,
     checklists: checklists.map((c) => ({ ...c, items: items.filter((i) => i.checklistId === c.id) })),
-    attachments,
+    attachments: attachments.map(({ uploadedByTechnicianId, ...a }) => ({
+      ...a,
+      mine: req.trabajosTechnicianId ? uploadedByTechnicianId === req.trabajosTechnicianId : !!req.userId && a.uploadedBy === req.userId,
+    })),
     activity,
   });
 });
@@ -510,13 +680,13 @@ trabajosRouter.post("/orders", requirePermission("trabajos.write"), async (req, 
       notes: str(b["notes"], 5000),
       createdBy: req.userId ?? null,
     }).returning();
-    await tx.insert(workOrderActivityTable).values({ workOrderId: o!.id, actorUserId: req.userId ?? null, action: "created", payload: { title } });
+    await tx.insert(workOrderActivityTable).values({ workOrderId: o!.id, ...actor(req), action: "created", payload: { title } });
 
     const items = [...(template?.items ?? []), ...extraItems];
     if (items.length) {
       const [cl] = await tx.insert(workOrderChecklistsTable).values({ workOrderId: o!.id, title: template?.label ?? "Checklist" }).returning();
       await tx.insert(workOrderChecklistItemsTable).values(items.map((text, position) => ({ checklistId: cl!.id, text, position })));
-      await tx.insert(workOrderActivityTable).values({ workOrderId: o!.id, actorUserId: req.userId ?? null, action: "checklist_added", payload: { title: cl!.title } });
+      await tx.insert(workOrderActivityTable).values({ workOrderId: o!.id, ...actor(req), action: "checklist_added", payload: { title: cl!.title } });
     }
     return o!;
   });
@@ -599,7 +769,7 @@ trabajosRouter.patch("/orders/:id", requirePermission("trabajos.execute"), async
   const updated = await db.transaction(async (tx) => {
     const [u] = await tx.update(workOrdersTable).set({ ...patch, updatedAt: new Date() }).where(eq(workOrdersTable.id, order.id)).returning();
     for (const [action, payload] of events) {
-      await tx.insert(workOrderActivityTable).values({ workOrderId: order.id, actorUserId: req.userId ?? null, action, payload });
+      await tx.insert(workOrderActivityTable).values({ workOrderId: order.id, ...actor(req), action, payload });
     }
     return u!;
   });
@@ -618,7 +788,7 @@ trabajosRouter.patch("/orders/:id", requirePermission("trabajos.execute"), async
     notes.push({ kind: "rescheduled", orderId: order.id, teamId: newTeam, from: order.scheduledAt });
   }
   if (becameCancelled && (oldTeam ?? newTeam)) notes.push({ kind: "cancelled", orderId: order.id, teamId: (oldTeam ?? newTeam)! });
-  if (updated.status === "completado" && order.status !== "completado") notes.push({ kind: "completed", orderId: order.id, byUserId: req.userId ?? null });
+  if (updated.status === "completado" && order.status !== "completado") notes.push({ kind: "completed", orderId: order.id, byUserId: req.userId ?? null, byTechnicianId: req.trabajosTechnicianId ?? null });
   void notifyWork(orgId, notes);
 
   res.json(updated);
@@ -705,6 +875,7 @@ trabajosRouter.patch("/items/:id", requirePermission("trabajos.execute"), async 
     if (typeof b["done"] === "boolean" && b["done"] !== current.done) {
       patch.done = b["done"];
       patch.doneBy = b["done"] ? req.userId ?? null : null;
+      patch.doneByTechnicianId = b["done"] ? req.trabajosTechnicianId ?? null : null;
       patch.doneAt = b["done"] ? new Date() : null;
       await logActivity(tx, req, order.id, b["done"] ? "item_checked" : "item_unchecked", { text: current.text });
     }
@@ -742,7 +913,7 @@ trabajosRouter.post("/orders/:id/attachments/link", requirePermission("trabajos.
   if (!url || !isHttpUrl(url)) { res.status(400).json({ error: "invalid_url" }); return; }
   const title = str(req.body?.title, 200) ?? new URL(url).hostname;
   const att = await db.transaction(async (tx) => {
-    const [a] = await tx.insert(workOrderAttachmentsTable).values({ workOrderId: order.id, kind: "link", title, url, uploadedBy: req.userId ?? null }).returning({
+    const [a] = await tx.insert(workOrderAttachmentsTable).values({ workOrderId: order.id, kind: "link", title, url, uploadedBy: req.userId ?? null, uploadedByTechnicianId: req.trabajosTechnicianId ?? null }).returning({
       id: workOrderAttachmentsTable.id, kind: workOrderAttachmentsTable.kind, title: workOrderAttachmentsTable.title, url: workOrderAttachmentsTable.url, createdAt: workOrderAttachmentsTable.createdAt,
     });
     await logActivity(tx, req, order.id, "attachment_added", { kind: "link", title });
@@ -767,7 +938,7 @@ trabajosRouter.post("/orders/:id/attachments/file", requirePermission("trabajos.
   const att = await db.transaction(async (tx) => {
     const [a] = await tx.insert(workOrderAttachmentsTable).values({
       workOrderId: order.id, kind: "file", title, mime: file.mimetype, sizeBytes: file.size,
-      fileData: file.buffer.toString("base64"), uploadedBy: req.userId ?? null,
+      fileData: file.buffer.toString("base64"), uploadedBy: req.userId ?? null, uploadedByTechnicianId: req.trabajosTechnicianId ?? null,
     }).returning({
       id: workOrderAttachmentsTable.id, kind: workOrderAttachmentsTable.kind, title: workOrderAttachmentsTable.title,
       mime: workOrderAttachmentsTable.mime, sizeBytes: workOrderAttachmentsTable.sizeBytes, createdAt: workOrderAttachmentsTable.createdAt,
@@ -797,10 +968,11 @@ trabajosRouter.delete("/attachments/:id", requirePermission("trabajos.execute"),
   const orderId = id ? await orderIdForAttachment(id) : null;
   const order = orderId ? await loadVisibleOrder(req, orderId) : null;
   if (!order || !id) { res.status(404).json({ error: "not_found" }); return; }
-  const [a] = await db.select({ uploadedBy: workOrderAttachmentsTable.uploadedBy, title: workOrderAttachmentsTable.title })
+  const [a] = await db.select({ uploadedBy: workOrderAttachmentsTable.uploadedBy, uploadedByTechnicianId: workOrderAttachmentsTable.uploadedByTechnicianId, title: workOrderAttachmentsTable.title })
     .from(workOrderAttachmentsTable).where(eq(workOrderAttachmentsTable.id, id));
   // Un técnico solo puede quitar lo que subió él.
-  if (!canManage(req) && a?.uploadedBy !== req.userId) { res.status(403).json({ error: "permission_denied" }); return; }
+  const isMine = req.trabajosTechnicianId ? a?.uploadedByTechnicianId === req.trabajosTechnicianId : !!req.userId && a?.uploadedBy === req.userId;
+  if (!canManage(req) && !isMine) { res.status(403).json({ error: "permission_denied" }); return; }
   await db.transaction(async (tx) => {
     await tx.delete(workOrderAttachmentsTable).where(eq(workOrderAttachmentsTable.id, id));
     await logActivity(tx, req, order.id, "attachment_removed", { title: a?.title ?? null });

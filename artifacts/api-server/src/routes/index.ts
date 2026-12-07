@@ -18,6 +18,7 @@ import { whatsappRouter, whatsappWebhookRouter } from "./whatsapp";
 import { metaLeadAdsRouter, metaLeadAdsWebhookRouter } from "./metaLeadAds";
 import { telegramRouter, telegramWebhookRouter } from "./telegram";
 import { trabajosBotWebhookRouter } from "./trabajosBotWebhook";
+import { trabajosTgRouter } from "./trabajosTg";
 import { integrationsRouter } from "./integrations";
 import { requireAuth, resolveOrg } from "../middlewares/auth";
 import { controlCenterRouter } from "./control-center";
@@ -84,6 +85,9 @@ router.use("/meta-leads", metaLeadAdsWebhookRouter);
 router.use("/telegram", telegramWebhookRouter);
 // Bot propio de Omni Trabajos — público (Telegram lo llama sin auth, secreto en la URL)
 router.use("/trabajos-bot", trabajosBotWebhookRouter);
+// Mini App de Omni Trabajos para técnicos sin cuenta — autenticada con initData
+// de Telegram y una sesión firmada propia (no Clerk). Ver routes/trabajosTg.ts.
+router.use("/trabajos-tg", trabajosTgRouter);
 
 // ── Fleet delivery-status webhook — public (la app de reparto del cliente
 // llama esto sin auth, con el secreto en la propia URL) ───────────────────────

@@ -68,6 +68,7 @@ import TimePage from "@/pages/time";
 import FleetPage from "@/pages/fleet";
 import TallerPage from "@/pages/taller";
 import TrabajosPage from "@/pages/trabajos";
+import TgTrabajosApp from "@/pages/tg-trabajos";
 import OnboardWizardPage from "@/pages/control-center/onboard-wizard";
 import PortalPage from "@/pages/portal";
 import PublicInvoicePage from "@/pages/PublicInvoicePage";
@@ -270,6 +271,8 @@ function AppRoutes() {
     <Switch>
       <Route path="/" component={HomeRedirect} />
       <Route path="/portal" component={PortalPage} />
+      {/* Mini App de Telegram para técnicos sin cuenta (sesión propia, sin Clerk) */}
+      <Route path="/tg" nest><TgTrabajosApp /></Route>
       <Route path="/invoice/:token" component={PublicInvoicePage} />
       <Route path="/a-medida" component={AMedidaLandingPage} />
       <Route path="/sign-in/*?" component={SignInPage} />

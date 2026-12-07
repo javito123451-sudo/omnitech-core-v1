@@ -294,6 +294,8 @@ declare global {
     interface Request {
       /** Current effective workspace role used for permission checks */
       effectiveRole?: string;
+      /** Omni Trabajos: técnico SIN cuenta identificado por su Telegram (Mini App). */
+      trabajosTechnicianId?: number;
       /** True when this request is a support session (SuperAdmin in client workspace) */
       supportSession?: {
         /** The admin who initiated the support session */

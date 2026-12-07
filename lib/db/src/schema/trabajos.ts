@@ -68,6 +68,38 @@ export const workTeamMembersTable = pgTable("work_team_members", {
   index("idx_work_team_members_user").on(t.userId),
 ]);
 
+/**
+ * Técnicos de campo SIN cuenta de OmniTech: se dan de alta con nombre y teléfono
+ * y se identifican por su Telegram (código W-XXXXXX de un solo uso que el bot de
+ * Trabajos recibe por «/start»). Trabajan las fichas desde la Mini App de Telegram
+ * con los mismos permisos que el rol "tecnico" (solo las fichas de sus equipos).
+ */
+export const workTechniciansTable = pgTable("work_technicians", {
+  id:                 serial("id").primaryKey(),
+  orgId:              integer("org_id").notNull().references(() => organizationsTable.id, { onDelete: "cascade" }),
+  name:               text("name").notNull(),
+  phone:              text("phone"),
+  telegramUserId:     text("telegram_user_id"),
+  telegramUsername:   text("telegram_username"),
+  telegramLinkedAt:   timestamp("telegram_linked_at", { withTimezone: true }),
+  linkCode:           text("link_code"),
+  linkCodeExpiresAt:  timestamp("link_code_expires_at", { withTimezone: true }),
+  active:             boolean("active").notNull().default(true),
+  createdAt:          timestamp("created_at").notNull().defaultNow(),
+}, (t) => [
+  index("idx_work_technicians_org").on(t.orgId),
+  uniqueIndex("uq_work_technicians_link_code").on(t.linkCode),
+  uniqueIndex("uq_work_technicians_org_tg_user").on(t.orgId, t.telegramUserId),
+]);
+
+export const workTeamTechniciansTable = pgTable("work_team_technicians", {
+  teamId:       integer("team_id").notNull().references(() => workTeamsTable.id, { onDelete: "cascade" }),
+  technicianId: integer("technician_id").notNull().references(() => workTechniciansTable.id, { onDelete: "cascade" }),
+}, (t) => [
+  primaryKey({ columns: [t.teamId, t.technicianId] }),
+  index("idx_work_team_technicians_tech").on(t.technicianId),
+]);
+
 export const workOrdersTable = pgTable("work_orders", {
   id:             serial("id").primaryKey(),
   orgId:          integer("org_id").notNull().references(() => organizationsTable.id, { onDelete: "cascade" }),
@@ -106,6 +138,7 @@ export const workOrderChecklistItemsTable = pgTable("work_order_checklist_items"
   text:        text("text").notNull(),
   done:        boolean("done").notNull().default(false),
   doneBy:      integer("done_by").references(() => usersTable.id, { onDelete: "set null" }),
+  doneByTechnicianId: integer("done_by_technician_id").references(() => workTechniciansTable.id, { onDelete: "set null" }),
   doneAt:      timestamp("done_at", { withTimezone: true }),
   position:    integer("position").notNull().default(0),
 }, (t) => [index("idx_work_order_items_checklist").on(t.checklistId)]);
@@ -120,6 +153,7 @@ export const workOrderAttachmentsTable = pgTable("work_order_attachments", {
   sizeBytes:   integer("size_bytes"),
   fileData:    text("file_data"),      // base64, solo kind=file — nunca se devuelve en listados
   uploadedBy:  integer("uploaded_by").references(() => usersTable.id, { onDelete: "set null" }),
+  uploadedByTechnicianId: integer("uploaded_by_technician_id").references(() => workTechniciansTable.id, { onDelete: "set null" }),
   createdAt:   timestamp("created_at").notNull().defaultNow(),
 }, (t) => [index("idx_work_order_attachments_order").on(t.workOrderId)]);
 
@@ -127,6 +161,7 @@ export const workOrderActivityTable = pgTable("work_order_activity", {
   id:          serial("id").primaryKey(),
   workOrderId: integer("work_order_id").notNull().references(() => workOrdersTable.id, { onDelete: "cascade" }),
   actorUserId: integer("actor_user_id").references(() => usersTable.id, { onDelete: "set null" }),
+  actorTechnicianId: integer("actor_technician_id").references(() => workTechniciansTable.id, { onDelete: "set null" }),
   action:      text("action").notNull(),
   payload:     jsonb("payload").$type<Record<string, unknown>>().notNull().default({}),
   createdAt:   timestamp("created_at").notNull().defaultNow(),
@@ -134,6 +169,7 @@ export const workOrderActivityTable = pgTable("work_order_activity", {
 
 export type WorkOrder = typeof workOrdersTable.$inferSelect;
 export type WorkTeam = typeof workTeamsTable.$inferSelect;
+export type WorkTechnician = typeof workTechniciansTable.$inferSelect;
 
 export const WORK_ORDER_STATUSES = [
   "pendiente", "programado", "en_curso", "bloqueado", "completado", "cancelado",

@@ -169,6 +169,13 @@
       "when": 1796653765105,
       "tag": "0023_trabajos_bot_propio",
       "breakpoints": true
+    },
+    {
+      "idx": 24,
+      "version": "7",
+      "when": 1796657357986,
+      "tag": "0024_trabajos_tecnicos_telegram",
+      "breakpoints": true
     }
   ]
 }
