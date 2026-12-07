@@ -116,6 +116,7 @@ const ERROR_MESSAGES: Record<string, string> = {
   session_expired: "La sesión ha caducado. Cierra y vuelve a abrir «Mis trabajos».",
   invalid_token: "Ese token no es válido. Cópialo entero de @BotFather (números, dos puntos y letras).",
   same_as_ava_bot: "Ese token es el del bot de AVA. Usa otro bot distinto para Trabajos.",
+  bot_in_use_other_workspace: "Ese bot ya lo usa otro workspace. Crea un bot nuevo en @BotFather para este (si no, el otro se quedaría sin avisos).",
   webhook_failed: "Telegram no aceptó la configuración del bot. Prueba otra vez en un minuto.",
   module_disabled: "El módulo Omni Trabajos no está activado en tu workspace.",
 };

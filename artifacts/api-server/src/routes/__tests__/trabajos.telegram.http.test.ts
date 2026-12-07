@@ -302,6 +302,21 @@ describe.skipIf(!hasRealDb)("Omni Trabajos × bot propio de Telegram (Postgres r
     expect(JSON.stringify((await call("GET", "/telegram/status")).body)).not.toContain(AVISOS_TOKEN);
   });
 
+  it("no deja usar en otro workspace un bot que ya es de este (le quitaría el webhook)", async () => {
+    const [other] = await createTempOrgs(1, "trabajos-bot-otro") as [number];
+    try {
+      id = { orgId: other, role: "owner", userId: admin };
+      webhookCalls.length = 0;
+      const r = await call("PUT", "/telegram/bot", { token: AVISOS_TOKEN });
+      expect(r.status).toBe(400);
+      expect(r.body["error"]).toBe("bot_in_use_other_workspace");
+      expect(webhookCalls).toEqual([]);
+    } finally {
+      id = { orgId: org, role: "owner", userId: admin };
+      await deleteTempOrgs([other]);
+    }
+  });
+
   it("con bot propio, el bot de AVA ya no vincula (los grupos siguen fuera de AVA)", async () => {
     const l = await call("POST", `/teams/${teamId}/telegram/link`);
     expect(l.body["url"]).toBe(`https://t.me/AvisosTestBot?startgroup=${l.body["code"]}`);
