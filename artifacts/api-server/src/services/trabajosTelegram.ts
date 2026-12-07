@@ -22,8 +22,9 @@ import { randomBytes, randomInt } from "node:crypto";
 import {
   db, orgIntegrationsTable, workTeamsTable, workNotifySettingsTable, workOrdersTable,
   clientsTable, workOrderChecklistsTable, workOrderChecklistItemsTable, usersTable, organizationsTable,
+  workTechniciansTable, workTeamTechniciansTable,
 } from "@workspace/db";
-import { and, eq, gt, sql } from "drizzle-orm";
+import { and, asc, eq, gt, gte, inArray, lt, ne, notInArray, sql } from "drizzle-orm";
 import { decryptCredentials, encryptCredentials, logIntegrationEvent } from "../utils/integrationCreds";
 
 const TG = (token: string, method: string) => `https://api.telegram.org/bot${token}/${method}`;
@@ -160,14 +161,18 @@ export async function orgForTrabajosBotSecret(secret: string): Promise<number | 
 
 export const escapeHtml = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 
-export async function sendTelegramHtml(orgId: number, chatId: string, html: string, summary: string): Promise<{ ok: boolean; error?: string }> {
+export type TgReplyMarkup = { inline_keyboard: Array<Array<{ text: string; url?: string; web_app?: { url: string } }>> };
+
+export async function sendTelegramHtml(
+  orgId: number, chatId: string, html: string, summary: string, replyMarkup?: TgReplyMarkup,
+): Promise<{ ok: boolean; error?: string }> {
   const token = await getOrgTelegramToken(orgId);
   if (!token) return { ok: false, error: "telegram_not_configured" };
   try {
     const r = await fetch(TG(token, "sendMessage"), {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ chat_id: chatId, text: html, parse_mode: "HTML", disable_web_page_preview: true }),
+      body: JSON.stringify({ chat_id: chatId, text: html, parse_mode: "HTML", disable_web_page_preview: true, ...(replyMarkup ? { reply_markup: replyMarkup } : {}) }),
     });
     const d = await r.json() as { ok: boolean; description?: string };
     try {
@@ -185,10 +190,71 @@ export async function sendTelegramHtml(orgId: number, chatId: string, html: stri
 
 // ── Códigos de vinculación ───────────────────────────────────────────────────
 
-function newCode(prefix: "T" | "A"): string {
+function newCode(prefix: "T" | "A" | "W"): string {
   let s = "";
   for (let i = 0; i < 6; i++) s += CODE_ALPHABET[randomInt(CODE_ALPHABET.length)];
   return `${prefix}-${s}`;
+}
+
+// ── Técnicos sin cuenta (Mini App) ───────────────────────────────────────────
+
+/** URL de la Mini App de Trabajos (la abre Telegram con initData firmado). */
+export function miniAppUrl(orgId: number, orderId?: number): string {
+  return `${publicAppUrl()}/tg/trabajos${orderId ? `/${orderId}` : ""}?org=${orgId}`;
+}
+
+export async function createTechnicianLinkCode(technicianId: number): Promise<{ code: string; expiresAt: Date }> {
+  const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000); // se envía por WhatsApp: una semana
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const code = newCode("W");
+    try {
+      await db.update(workTechniciansTable).set({ linkCode: code, linkCodeExpiresAt: expiresAt }).where(eq(workTechniciansTable.id, technicianId));
+      return { code, expiresAt };
+    } catch { /* colisión: reintenta */ }
+  }
+  throw new Error("could_not_generate_code");
+}
+
+async function technicianForTelegramUser(orgId: number, tgUserId: string) {
+  const [t] = await db.select().from(workTechniciansTable)
+    .where(and(eq(workTechniciansTable.orgId, orgId), eq(workTechniciansTable.telegramUserId, tgUserId), eq(workTechniciansTable.active, true)));
+  return t ?? null;
+}
+
+async function technicianTeamIds(technicianId: number): Promise<number[]> {
+  const rows = await db.select({ id: workTeamTechniciansTable.teamId }).from(workTeamTechniciansTable)
+    .where(eq(workTeamTechniciansTable.technicianId, technicianId));
+  return rows.map((r) => r.id);
+}
+
+async function setMiniAppMenuButton(orgId: number, chatId: string): Promise<void> {
+  const token = await getOrgTelegramToken(orgId);
+  if (!token) return;
+  await fetch(TG(token, "setChatMenuButton"), {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ chat_id: chatId, menu_button: { type: "web_app", text: "Mis trabajos", web_app: { url: miniAppUrl(orgId) } } }),
+  }).catch(() => undefined);
+}
+
+const openAppButton = (orgId: number, text = "📋 Mis trabajos", orderId?: number): TgReplyMarkup =>
+  ({ inline_keyboard: [[{ text, web_app: { url: miniAppUrl(orgId, orderId) } }]] });
+
+/** Lista de hoy y próximos 7 días para un técnico (texto del bot). */
+async function technicianAgendaHtml(orgId: number, technicianId: number): Promise<string> {
+  const teams = await technicianTeamIds(technicianId);
+  if (!teams.length) return "Todavía no estás en ningún equipo. Pide a tu responsable que te añada.";
+  const tz = await orgTimezone(orgId);
+  const from = new Date(); from.setHours(0, 0, 0, 0);
+  const to = new Date(from.getTime() + 8 * 86_400_000);
+  const rows = await db.select({ id: workOrdersTable.id, title: workOrdersTable.title, scheduledAt: workOrdersTable.scheduledAt, address: workOrdersTable.address, status: workOrdersTable.status })
+    .from(workOrdersTable)
+    .where(and(eq(workOrdersTable.orgId, orgId), inArray(workOrdersTable.assignedTeamId, teams),
+      notInArray(workOrdersTable.status, ["completado", "cancelado"]),
+      gte(workOrdersTable.scheduledAt, from), lt(workOrdersTable.scheduledAt, to)))
+    .orderBy(asc(workOrdersTable.scheduledAt)).limit(15);
+  if (!rows.length) return "No tienes trabajos programados para los próximos días. 👌";
+  return ["📋 <b>Tus próximos trabajos</b>", ...rows.map((r) =>
+    `\n• <b>${fmtWhen(r.scheduledAt, tz)}</b> — ${escapeHtml(r.title)}${r.address ? `\n  📍 ${escapeHtml(r.address)}` : ""}`)].join("\n");
 }
 
 export async function createTeamLinkCode(teamId: number): Promise<{ code: string; expiresAt: Date }> {
@@ -221,10 +287,11 @@ export async function createAdminLinkCode(orgId: number): Promise<{ code: string
 export interface TrabajosTgMessage {
   text?: string;
   chat: { id: number | string; type?: string; title?: string; first_name?: string; username?: string };
-  from?: { first_name?: string; username?: string };
+  from?: { id?: number | string; first_name?: string; username?: string };
 }
 
-const CODE_RE = /\b([TA]-[A-Z0-9]{6})\b/i;
+const CODE_RE = /\b([TAW]-[A-Z0-9]{6})\b/i;
+const FICHA_RE = /\bF-(\d{1,10})\b/;
 
 /**
  * Procesa los mensajes que le tocan a Omni Trabajos. Devuelve true si el mensaje
@@ -243,17 +310,41 @@ export async function handleTrabajosTelegramMessage(orgId: number, msg: Trabajos
   const chatId = String(msg.chat.id);
   const chatTitle = msg.chat.title ?? (msg.chat.first_name ? `Chat con ${msg.chat.first_name}` : msg.chat.username ?? chatId);
 
-  if (cmd && ["vincular", "start"].includes(cmd[1]!.toLowerCase())) {
-    const m = (cmd[2] ?? "").match(CODE_RE);
-    if (!m) {
-      if (cmd[1]!.toLowerCase() === "vincular") {
-        await sendTelegramHtml(orgId, chatId, "Escribe el código que te da OmniTech, por ejemplo: <code>/vincular T-AB12CD</code>", "trabajos: vincular sin código");
-        return true;
-      }
-      return isGroup; // /start normal en privado: sigue a AVA
-    }
+  const linkCode = cmd && ["vincular", "start"].includes(cmd[1]!.toLowerCase()) ? (cmd[2] ?? "").match(CODE_RE) : null;
+  if (cmd && cmd[1]!.toLowerCase() === "vincular" && !linkCode) {
+    await sendTelegramHtml(orgId, chatId, "Escribe el código que te da OmniTech, por ejemplo: <code>/vincular T-AB12CD</code>", "trabajos: vincular sin código");
+    return true;
+  }
+  if (linkCode) {
+    const m = linkCode;
     const code = m[1]!.toUpperCase();
     const now = new Date();
+
+    if (code.startsWith("W-")) {
+      if (isGroup) {
+        await sendTelegramHtml(orgId, chatId, "Este enlace es personal: ábrelo en tu chat privado con el bot.", "trabajos: código de técnico en grupo");
+        return true;
+      }
+      const tgUserId = msg.from?.id != null ? String(msg.from.id) : chatId;
+      const [tech] = await db.select().from(workTechniciansTable)
+        .where(and(eq(workTechniciansTable.orgId, orgId), eq(workTechniciansTable.linkCode, code), gt(workTechniciansTable.linkCodeExpiresAt, now)));
+      if (!tech) {
+        await sendTelegramHtml(orgId, chatId, "❌ Enlace no válido o caducado. Pide a tu responsable que te mande uno nuevo.", "trabajos: código de técnico inválido");
+        return true;
+      }
+      // Un Telegram = un técnico por workspace: si ya estaba en otro técnico, se libera.
+      await db.update(workTechniciansTable).set({ telegramUserId: null, telegramUsername: null, telegramLinkedAt: null })
+        .where(and(eq(workTechniciansTable.orgId, orgId), eq(workTechniciansTable.telegramUserId, tgUserId), ne(workTechniciansTable.id, tech.id)));
+      await db.update(workTechniciansTable).set({
+        telegramUserId: tgUserId, telegramUsername: msg.from?.username ?? null, telegramLinkedAt: now,
+        linkCode: null, linkCodeExpiresAt: null,
+      }).where(eq(workTechniciansTable.id, tech.id));
+      await setMiniAppMenuButton(orgId, chatId);
+      await sendTelegramHtml(orgId, chatId,
+        `👋 Hola, <b>${escapeHtml(tech.name)}</b>. Ya estás dado de alta.\n\nAquí puedes ver tus trabajos, marcar el checklist, subir fotos y cerrar cada trabajo. Pulsa el botón o escribe /hoy.`,
+        `trabajos: técnico vinculado ${tech.name}`, openAppButton(orgId));
+      return true;
+    }
 
     if (code.startsWith("T-")) {
       const [team] = await db.select().from(workTeamsTable)
@@ -296,6 +387,27 @@ export async function handleTrabajosTelegramMessage(orgId: number, msg: Trabajos
     return true;
   }
 
+  // Técnico vinculado: /start F-<id> (botón del aviso del grupo), /hoy, /trabajos, /start.
+  if (!isGroup && cmd && msg.from?.id != null) {
+    const name = cmd[1]!.toLowerCase();
+    const tech = ["start", "hoy", "trabajos"].includes(name) ? await technicianForTelegramUser(orgId, String(msg.from.id)) : null;
+    if (tech) {
+      const f = (cmd[2] ?? "").match(FICHA_RE);
+      if (name === "start" && f) {
+        const orderId = Number(f[1]);
+        const teams = await technicianTeamIds(tech.id);
+        const [o] = teams.length ? await db.select({ id: workOrdersTable.id, title: workOrdersTable.title }).from(workOrdersTable)
+          .where(and(eq(workOrdersTable.id, orderId), eq(workOrdersTable.orgId, orgId), inArray(workOrdersTable.assignedTeamId, teams))) : [];
+        if (!o) { await sendTelegramHtml(orgId, chatId, "Ese trabajo no está asignado a tu equipo.", "trabajos: ficha no visible"); return true; }
+        await sendTelegramHtml(orgId, chatId, `🛠 <b>${escapeHtml(o.title)}</b>`, `trabajos: abrir ficha #${o.id}`, openAppButton(orgId, "📲 Abrir la ficha", o.id));
+        return true;
+      }
+      await setMiniAppMenuButton(orgId, chatId);
+      await sendTelegramHtml(orgId, chatId, await technicianAgendaHtml(orgId, tech.id), "trabajos: agenda del técnico", openAppButton(orgId));
+      return true;
+    }
+  }
+
   // Los grupos (de equipo o no) nunca entran en el flujo de clientes de AVA.
   return isGroup;
 }
@@ -307,7 +419,7 @@ export type WorkNotifyEvent =
   | { kind: "unassigned"; orderId: number; teamId: number; newTeamName: string | null }
   | { kind: "rescheduled"; orderId: number; teamId: number; from: Date | null }
   | { kind: "cancelled"; orderId: number; teamId: number }
-  | { kind: "completed"; orderId: number; byUserId: number | null };
+  | { kind: "completed"; orderId: number; byUserId: number | null; byTechnicianId?: number | null };
 
 async function orgTimezone(orgId: number): Promise<string> {
   const [o] = await db.select({ tz: organizationsTable.timezone }).from(organizationsTable).where(eq(organizationsTable.id, orgId));
@@ -321,8 +433,18 @@ function fmtWhen(d: Date | null, tz: string): string {
   return `${day} · ${time}`;
 }
 
+/**
+ * Botón «Abrir la ficha» para los avisos de grupo. En grupos Telegram no permite
+ * botones de Mini App, así que lleva al chat privado con el bot (/start F-<id>),
+ * que responde con el botón que abre la ficha dentro de Telegram.
+ */
+async function fichaButton(orgId: number, orderId: number): Promise<TgReplyMarkup | undefined> {
+  const bot = await getBotUsername(orgId);
+  return bot ? { inline_keyboard: [[{ text: "📲 Abrir la ficha", url: `https://t.me/${bot}?start=F-${orderId}` }]] } : undefined;
+}
+
 /** Construye el texto del aviso. Exportado para los tests. */
-export async function buildWorkNotifyMessage(orgId: number, ev: WorkNotifyEvent): Promise<{ chatId: string; html: string; summary: string } | null> {
+export async function buildWorkNotifyMessage(orgId: number, ev: WorkNotifyEvent): Promise<{ chatId: string; html: string; summary: string; replyMarkup?: TgReplyMarkup } | null> {
   const [o] = await db.select().from(workOrdersTable).where(and(eq(workOrdersTable.id, ev.orderId), eq(workOrdersTable.orgId, orgId)));
   if (!o) return null;
   const tz = await orgTimezone(orgId);
@@ -333,7 +455,9 @@ export async function buildWorkNotifyMessage(orgId: number, ev: WorkNotifyEvent)
     const [s] = await db.select({ chatId: workNotifySettingsTable.adminChatId }).from(workNotifySettingsTable).where(eq(workNotifySettingsTable.orgId, orgId));
     if (!s?.chatId) return null;
     const [team] = o.assignedTeamId ? await db.select({ name: workTeamsTable.name }).from(workTeamsTable).where(eq(workTeamsTable.id, o.assignedTeamId)) : [];
-    const [by] = ev.byUserId ? await db.select({ name: usersTable.name, email: usersTable.email }).from(usersTable).where(eq(usersTable.id, ev.byUserId)) : [];
+    const [byUser] = ev.byUserId ? await db.select({ name: usersTable.name, email: usersTable.email }).from(usersTable).where(eq(usersTable.id, ev.byUserId)) : [];
+    const [byTech] = ev.byTechnicianId ? await db.select({ name: workTechniciansTable.name }).from(workTechniciansTable).where(eq(workTechniciansTable.id, ev.byTechnicianId)) : [];
+    const by = byUser ?? (byTech ? { name: byTech.name, email: byTech.name } : undefined);
     const lines = [
       `✅ <b>Trabajo completado</b>`,
       title,
@@ -364,9 +488,9 @@ export async function buildWorkNotifyMessage(orgId: number, ev: WorkNotifyEvent)
       contact ? `👤 ${escapeHtml(contact)}${phone ? ` · ${escapeHtml(phone)}` : ""}` : null,
       n > 0 ? `☑️ Checklist: ${n} tarea${n === 1 ? "" : "s"}` : null,
       o.notes ? `📝 ${escapeHtml(o.notes.slice(0, 300))}` : null,
-      `🔗 <a href="${link}">Abrir la ficha</a>`,
+      `🔗 <a href="${link}">Ver en OmniTech</a>`,
     ];
-    return { chatId: team.chatId, html: lines.filter(Boolean).join("\n"), summary: `trabajos: asignado #${o.id} a ${team.name}` };
+    return { chatId: team.chatId, html: lines.filter(Boolean).join("\n"), summary: `trabajos: asignado #${o.id} a ${team.name}`, replyMarkup: await fichaButton(orgId, o.id) };
   }
 
   if (ev.kind === "rescheduled") {
@@ -375,9 +499,9 @@ export async function buildWorkNotifyMessage(orgId: number, ev: WorkNotifyEvent)
       title,
       `Antes: <s>${fmtWhen(ev.from, tz)}</s>`,
       `Ahora: <b>${fmtWhen(o.scheduledAt, tz)}</b>`,
-      `🔗 <a href="${link}">Abrir la ficha</a>`,
+      `🔗 <a href="${link}">Ver en OmniTech</a>`,
     ];
-    return { chatId: team.chatId, html: lines.join("\n"), summary: `trabajos: reprogramado #${o.id}` };
+    return { chatId: team.chatId, html: lines.join("\n"), summary: `trabajos: reprogramado #${o.id}`, replyMarkup: await fichaButton(orgId, o.id) };
   }
 
   if (ev.kind === "cancelled") {
@@ -414,7 +538,7 @@ async function notifyWorkNow(orgId: number, events: WorkNotifyEvent[]): Promise<
     for (const ev of events) {
       try {
         const msg = await buildWorkNotifyMessage(orgId, ev);
-        if (msg) await sendTelegramHtml(orgId, msg.chatId, msg.html, msg.summary);
+        if (msg) await sendTelegramHtml(orgId, msg.chatId, msg.html, msg.summary, msg.replyMarkup);
       } catch (err) {
         console.error("[Trabajos Telegram] Aviso fallido:", err);
       }

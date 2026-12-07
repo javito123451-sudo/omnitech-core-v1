@@ -4,8 +4,9 @@ import { Link } from "wouter";
 import { Plus, Pencil, Trash2, Users, Send, Link2, Unlink, BellRing, Copy, Check, Loader2, ExternalLink, Bot, KeyRound } from "lucide-react";
 import { useToast } from "@/hooks/use-toast";
 import { Modal, Field, ErrorBanner, EmptyState, inputCls, primaryBtn, ghostBtn } from "@/components/fleet/fleetUi";
+import { TechniciansSection } from "@/components/trabajos/TechniciansPanel";
 import {
-  useWorkTeamsPolling, useOrgMembers, useCreateTeam, useUpdateTeam, useDeleteTeam,
+  useWorkTeamsPolling, useOrgMembers, useTechnicians, useCreateTeam, useUpdateTeam, useDeleteTeam,
   useTelegramStatus, useLinkTeamTelegram, useUnlinkTeamTelegram, useTestTeamTelegram,
   useLinkAdminTelegram, useUnlinkAdminTelegram, useTestAdminTelegram, useSetTrabajosBot, useRemoveTrabajosBot,
   type WorkTeam, type TelegramLink,
@@ -25,19 +26,22 @@ function useErrToast() {
 function TeamForm({ team, onClose }: { team: WorkTeam | null; onClose: () => void }) {
   const { toast } = useToast();
   const members = useOrgMembers(true);
+  const techs = useTechnicians(true);
   const create = useCreateTeam();
   const update = useUpdateTeam();
   const [name, setName] = useState(team?.name ?? "");
   const [color, setColor] = useState(team?.color ?? COLORS[0]!);
   const [selected, setSelected] = useState<Set<number>>(new Set(team?.members.map((m) => m.userId) ?? []));
+  const [selectedTechs, setSelectedTechs] = useState<Set<number>>(new Set((team?.technicians ?? []).map((t) => t.id) ?? []));
+  const toggleTech = (id: number) => setSelectedTechs((s) => { const n = new Set(s); if (n.has(id)) n.delete(id); else n.add(id); return n; });
   const [err, setErr] = useState<string | null>(null);
 
   const toggle = (id: number) => setSelected((s) => { const n = new Set(s); if (n.has(id)) n.delete(id); else n.add(id); return n; });
   const submit = async () => {
     setErr(null);
     try {
-      if (team) await update.mutateAsync({ id: team.id, name: name.trim(), color, memberIds: [...selected] });
-      else await create.mutateAsync({ name: name.trim(), color, memberIds: [...selected] });
+      if (team) await update.mutateAsync({ id: team.id, name: name.trim(), color, memberIds: [...selected], technicianIds: [...selectedTechs] });
+      else await create.mutateAsync({ name: name.trim(), color, memberIds: [...selected], technicianIds: [...selectedTechs] });
       toast({ title: team ? "Equipo actualizado" : "Equipo creado" });
       onClose();
     } catch (e) { setErr((e as Error).message); }
@@ -65,9 +69,23 @@ function TeamForm({ team, onClose }: { team: WorkTeam | null; onClose: () => voi
               <span className="text-xs text-slate-500">{ROLE_LABEL[m.role] ?? m.role}</span>
             </label>
           ))}
-          {members.data?.length === 0 && <p className="text-sm text-slate-500">No hay miembros. Invita técnicos desde Ajustes.</p>}
+          {members.data?.length === 0 && <p className="text-sm text-slate-500">No hay miembros.</p>}
         </div>
       </div>
+      {!!techs.data?.length && (
+        <div>
+          <p className="text-xs text-slate-400 mb-2">Técnicos por Telegram</p>
+          <div className="max-h-56 overflow-y-auto space-y-1">
+            {techs.data.map((t) => (
+              <label key={t.id} className="flex items-center gap-3 px-2 py-1.5 rounded-lg hover:bg-slate-700/50 cursor-pointer">
+                <input type="checkbox" checked={selectedTechs.has(t.id)} onChange={() => toggleTech(t.id)} className="w-4 h-4 accent-blue-500" />
+                <span className="text-sm text-slate-200 flex-1">{t.name}</span>
+                <span className="text-xs text-slate-500">{t.telegram.linked ? "Telegram" : "pendiente"}</span>
+              </label>
+            ))}
+          </div>
+        </div>
+      )}
       <div className="flex justify-end gap-2">
         <button type="button" onClick={onClose} className={ghostBtn}>Cancelar</button>
         <button type="button" onClick={() => void submit()} disabled={!name.trim() || create.isPending || update.isPending} className={primaryBtn}>Guardar</button>
@@ -292,6 +310,9 @@ export function TeamsPanel() {
         )}
       </div>
 
+      {/* Técnicos sin cuenta (necesitan el bot) */}
+      {tg.data?.botConfigured && <TechniciansSection />}
+
       {/* Equipos */}
       <div className="flex justify-between items-center gap-3">
         <p className="text-sm text-slate-400">Los técnicos solo ven las fichas asignadas a sus equipos.</p>
@@ -313,7 +334,9 @@ export function TeamsPanel() {
             </div>
             <p className="text-sm text-slate-400 flex items-center gap-1.5">
               <Users className="w-4 h-4 shrink-0" />
-              {t.members.length ? t.members.map((m) => m.name ?? m.email).join(", ") : "Sin miembros"}
+              {t.members.length || t.technicians?.length
+                ? [...t.members.map((m) => m.name ?? m.email), ...(t.technicians ?? []).map((x) => `${x.name}${x.linked ? "" : " (pendiente)"}`)].join(", ")
+                : "Sin miembros"}
             </p>
             {tg.data?.botConfigured && (
               <div className="pt-2 border-t border-slate-700/50">

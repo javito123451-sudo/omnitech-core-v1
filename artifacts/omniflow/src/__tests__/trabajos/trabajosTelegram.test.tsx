@@ -8,7 +8,7 @@ vi.mock("@/lib/orgContext", () => ({ useOrg: () => ({ org: { id: 1, role: "admin
 const toast = vi.hoisted(() => vi.fn());
 vi.mock("@/hooks/use-toast", () => ({ useToast: () => ({ toast }) }));
 
-const state = vi.hoisted(() => ({ botConfigured: true, botSource: "ava" as "ava" | "trabajos", teamLinked: false, calls: [] as string[], bodies: [] as unknown[] }));
+const state = vi.hoisted(() => ({ botConfigured: true, botSource: "ava" as "ava" | "trabajos", teamLinked: false, calls: [] as string[], bodies: [] as unknown[], techs: [] as unknown[] }));
 
 vi.mock("@/lib/authFetch", () => ({
   authFetch: async (url: string, init: RequestInit = {}) => {
@@ -29,6 +29,16 @@ vi.mock("@/lib/authFetch", () => ({
     }]);
     if (path === "/teams/3/telegram/link") return json({ code: "T-AB23CD", expiresAt: "2026-12-08T22:00:00Z", botUsername: "AvaMontajesBot", command: "/vincular T-AB23CD", url: "https://t.me/AvaMontajesBot?startgroup=T-AB23CD" });
     if (path === "/teams/3/telegram/test") return json({ ok: true });
+    if (path === "/technicians" && method === "GET") return json(state.techs);
+    if (path === "/technicians" && method === "POST") {
+      state.techs.push({ id: 9, name: "Luis Pérez", phone: "612345678", active: true, createdAt: "2026-12-07T10:00:00Z",
+        telegram: { linked: false, username: null, linkedAt: null, pendingCode: "W-QW12ER" }, teams: [] });
+      return json({ id: 9, name: "Luis Pérez", phone: "612345678", link: {
+        code: "W-QW12ER", expiresAt: "2026-12-14T10:00:00Z", botUsername: "AvisosMontajeBot",
+        url: "https://t.me/AvisosMontajeBot?start=W-QW12ER",
+        whatsappUrl: "https://wa.me/34612345678?text=hola", message: "Hola Luis, abre este enlace: https://t.me/AvisosMontajeBot?start=W-QW12ER" } }, 201);
+    }
+    if (path === "/meta") return json({ statuses: [], templates: [], teams: [{ id: 3, name: "EQUIPO JAVY", color: "#10b981" }], canManage: true, canExecute: true, userId: 1 });
     return json({ ok: true });
   },
 }));
@@ -36,7 +46,7 @@ vi.mock("@/lib/authFetch", () => ({
 import { TeamsPanel } from "@/components/trabajos/TeamsPanel";
 
 const wrap = () => render(<QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}><TeamsPanel /></QueryClientProvider>);
-beforeEach(() => { state.botConfigured = true; state.botSource = "ava"; state.teamLinked = false; state.calls = []; state.bodies = []; toast.mockClear(); });
+beforeEach(() => { state.botConfigured = true; state.botSource = "ava"; state.teamLinked = false; state.calls = []; state.bodies = []; state.techs = []; toast.mockClear(); });
 
 describe("Avisos por Telegram en Equipos", () => {
   it("sin bot conectado manda a Integraciones y no ofrece vincular", async () => {
@@ -78,5 +88,20 @@ describe("Avisos por Telegram en Equipos", () => {
     expect(state.bodies).toContainEqual({ token });
     expect(await screen.findByText("Bot de avisos:")).toBeTruthy();
     expect(screen.getByText("@AvisosMontajeBot")).toBeTruthy();
+  });
+
+  it("da de alta un técnico sin cuenta y ofrece mandarle el enlace por WhatsApp", async () => {
+    state.botSource = "trabajos";
+    wrap();
+    fireEvent.click(await screen.findByRole("button", { name: /Técnico$/ }));
+    fireEvent.change(screen.getByLabelText("Nombre"), { target: { value: "Luis Pérez" } });
+    fireEvent.change(screen.getByLabelText(/Teléfono/), { target: { value: "612345678" } });
+    fireEvent.click(await screen.findByLabelText(/EQUIPO JAVY/));
+    fireEvent.click(screen.getByRole("button", { name: "Guardar y obtener enlace" }));
+    const wa = await screen.findByRole("link", { name: /Enviar por WhatsApp/ });
+    expect(wa.getAttribute("href")).toBe("https://wa.me/34612345678?text=hola");
+    const body = state.bodies.find((b) => (b as { name?: string }).name === "Luis Pérez") as { phone: string; teamIds: number[] };
+    expect(body).toMatchObject({ phone: "612345678", teamIds: [3] });
+    expect(await screen.findByText(/Pendiente de abrir el enlace/)).toBeTruthy();
   });
 });

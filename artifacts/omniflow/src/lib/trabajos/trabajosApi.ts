@@ -8,6 +8,23 @@ import { useOrg } from "@/lib/orgContext";
 
 const BASE = import.meta.env.BASE_URL.replace(/\/$/, "");
 
+/**
+ * Por dónde habla con el servidor. Por defecto, la app normal (/api/trabajos con la
+ * sesión de OmniTech). La Mini App de Telegram lo cambia a /api/trabajos-tg con su
+ * propia sesión firmada; el resto de la pantalla es exactamente la misma.
+ */
+export interface TrabajosTransport {
+  apiPath: string;
+  fetcher: (url: string, init?: RequestInit) => Promise<Response>;
+  /** Workspace fijo (Mini App). Si es null se usa el de la sesión de OmniTech. */
+  scope: number | null;
+  /** Cómo abrir un adjunto de archivo en este entorno. */
+  openAttachment?: (id: number) => Promise<void>;
+}
+let transport: TrabajosTransport = { apiPath: "/api/trabajos", fetcher: authFetch, scope: null };
+export function configureTrabajosTransport(t: TrabajosTransport) { transport = t; }
+export const isTelegramTransport = () => transport.apiPath !== "/api/trabajos";
+
 export const WORK_STATUSES = ["pendiente", "programado", "en_curso", "bloqueado", "completado", "cancelado"] as const;
 export const STATUS_LABEL: Record<string, string> = {
   pendiente: "Pendiente", programado: "Programado", en_curso: "En curso",
@@ -28,7 +45,7 @@ export interface WorkTeamLite { id: number; name: string; color: string }
 export interface WorkTemplate { key: string; label: string; items: string[] }
 export interface TrabajosMeta {
   statuses: string[]; templates: WorkTemplate[]; teams: WorkTeamLite[];
-  canManage: boolean; canExecute: boolean; userId: number | null;
+  canManage: boolean; canExecute: boolean; userId: number | null; technicianId?: number | null;
 }
 export interface WorkOrderRow {
   id: number; title: string; status: string; scheduledAt: string | null; durationMin: number | null;
@@ -41,6 +58,8 @@ export interface Checklist { id: number; workOrderId: number; title: string; pos
 export interface Attachment {
   id: number; kind: "link" | "file"; title: string; url: string | null; mime: string | null;
   sizeBytes: number | null; uploadedBy: number | null; createdAt: string;
+  /** Lo subió quien está viendo la ficha (puede borrarlo aunque no sea admin). */
+  mine?: boolean;
 }
 export interface Activity {
   id: number; action: string; payload: Record<string, unknown>; createdAt: string;
@@ -58,8 +77,15 @@ export interface TelegramLinkState { linked: boolean; chatTitle: string | null; 
 export interface WorkTeam {
   id: number; name: string; color: string;
   members: { userId: number; name: string | null; email: string }[];
+  technicians: { id: number; name: string; linked: boolean }[];
   telegram: TelegramLinkState;
 }
+export interface WorkTechnician {
+  id: number; name: string; phone: string | null; active: boolean; createdAt: string;
+  telegram: { linked: boolean; username: string | null; linkedAt: string | null; pendingCode: string | null };
+  teams: WorkTeamLite[];
+}
+export interface TechnicianLink { code: string; expiresAt: string; botUsername: string | null; url: string | null; whatsappUrl: string; message: string }
 export interface TelegramStatus { botConfigured: boolean; botSource: "trabajos" | "ava" | null; botUsername: string | null; admin: TelegramLinkState }
 export interface TelegramLink { code: string; expiresAt: string; botUsername: string | null; command: string; url: string | null }
 export interface OrgMemberLite { userId: number; name: string | null; email: string; role: string }
@@ -85,6 +111,9 @@ const ERROR_MESSAGES: Record<string, string> = {
   telegram_not_configured: "Primero conecta el bot de Telegram en Integraciones → Telegram.",
   telegram_not_linked: "Este chat todavía no está vinculado.",
   telegram_send_failed: "Telegram no aceptó el mensaje. Comprueba que el bot sigue en el grupo.",
+  not_a_technician: "Tu Telegram no está dado de alta como técnico. Pide a tu responsable el enlace de alta.",
+  invalid_telegram_data: "Abre esta pantalla desde el bot de Telegram.",
+  session_expired: "La sesión ha caducado. Cierra y vuelve a abrir «Mis trabajos».",
   invalid_token: "Ese token no es válido. Cópialo entero de @BotFather (números, dos puntos y letras).",
   same_as_ava_bot: "Ese token es el del bot de AVA. Usa otro bot distinto para Trabajos.",
   webhook_failed: "Telegram no aceptó la configuración del bot. Prueba otra vez en un minuto.",
@@ -99,7 +128,7 @@ export class TrabajosApiError extends Error {
 
 async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   const isForm = init.body instanceof FormData;
-  const res = await authFetch(`${BASE}/api/trabajos${path}`, {
+  const res = await transport.fetcher(`${BASE}${transport.apiPath}${path}`, {
     ...init,
     headers: { ...(init.body && !isForm ? { "Content-Type": "application/json" } : {}), ...(init.headers ?? {}) },
   });
@@ -115,15 +144,19 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
 
 /** Abre un adjunto de archivo (la descarga necesita el token, así que va por blob). */
 export async function openAttachmentFile(id: number): Promise<void> {
+  if (transport.openAttachment) return transport.openAttachment(id);
   const win = window.open("", "_blank");
-  const res = await authFetch(`${BASE}/api/trabajos/attachments/${id}/file`);
+  const res = await transport.fetcher(`${BASE}${transport.apiPath}/attachments/${id}/file`);
   if (!res.ok) { win?.close(); throw new Error(ERROR_MESSAGES["not_found"]); }
   const url = URL.createObjectURL(await res.blob());
   if (win) win.location.href = url; else window.location.href = url;
   setTimeout(() => URL.revokeObjectURL(url), 60_000);
 }
 
-const useOrgId = () => useOrg().org?.id ?? null;
+const useOrgId = () => {
+  const sessionOrg = useOrg().org?.id ?? null;
+  return transport.scope ?? sessionOrg;
+};
 const KEY = "trabajos";
 
 export function useTrabajosMeta() {
@@ -213,9 +246,28 @@ export const useDeleteAttachment = () => useTrabajosMutation((id: number) => req
 export const useAddComment = () => useTrabajosMutation((a: { orderId: number; text: string }) =>
   request<unknown>(`/orders/${a.orderId}/comments`, { method: "POST", body: json({ text: a.text }) }));
 
-export const useCreateTeam = () => useTrabajosMutation((b: { name: string; color?: string; memberIds: number[] }) => request<unknown>("/teams", { method: "POST", body: json(b) }));
-export const useUpdateTeam = () => useTrabajosMutation((a: { id: number; name?: string; color?: string; memberIds?: number[] }) =>
-  request<unknown>(`/teams/${a.id}`, { method: "PATCH", body: json({ name: a.name, color: a.color, memberIds: a.memberIds }) }));
+export const useCreateTeam = () => useTrabajosMutation((b: { name: string; color?: string; memberIds: number[]; technicianIds?: number[] }) => request<unknown>("/teams", { method: "POST", body: json(b) }));
+export const useUpdateTeam = () => useTrabajosMutation((a: { id: number; name?: string; color?: string; memberIds?: number[]; technicianIds?: number[] }) =>
+  request<unknown>(`/teams/${a.id}`, { method: "PATCH", body: json({ name: a.name, color: a.color, memberIds: a.memberIds, technicianIds: a.technicianIds }) }));
+
+// ── Técnicos sin cuenta (Telegram) ───────────────────────────────────────────
+
+export function useTechnicians(enabled: boolean, polling = false) {
+  const orgId = useOrgId();
+  return useQuery({
+    queryKey: [KEY, orgId, "technicians"],
+    queryFn: () => request<WorkTechnician[]>("/technicians"),
+    enabled: enabled && orgId !== null,
+    refetchInterval: polling ? 3000 : false,
+  });
+}
+export const useCreateTechnician = () => useTrabajosMutation((b: { name: string; phone?: string; teamIds: number[] }) =>
+  request<{ id: number; name: string; phone: string | null; link: TechnicianLink }>("/technicians", { method: "POST", body: json(b) }));
+export const useUpdateTechnician = () => useTrabajosMutation((a: { id: number; name?: string; phone?: string; teamIds?: number[]; active?: boolean }) =>
+  request<unknown>(`/technicians/${a.id}`, { method: "PATCH", body: json({ name: a.name, phone: a.phone, teamIds: a.teamIds, active: a.active }) }));
+export const useTechnicianLink = () => useTrabajosMutation((id: number) => request<TechnicianLink>(`/technicians/${id}/link`, { method: "POST" }));
+export const useUnlinkTechnician = () => useTrabajosMutation((id: number) => request<unknown>(`/technicians/${id}/telegram`, { method: "DELETE" }));
+export const useDeleteTechnician = () => useTrabajosMutation((id: number) => request<unknown>(`/technicians/${id}`, { method: "DELETE" }));
 export const useDeleteTeam = () => useTrabajosMutation((id: number) => request<unknown>(`/teams/${id}`, { method: "DELETE" }));
 
 // ── Telegram ─────────────────────────────────────────────────────────────────

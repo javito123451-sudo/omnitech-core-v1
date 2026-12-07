@@ -386,7 +386,7 @@ export function WorkOrderView({ id, onClose, onEdit }: { id: number; onClose: ()
                 {addingLink && <AddLinkForm orderId={o.id} onDone={() => setAddingLink(false)} />}
                 {links.length === 0 && !addingLink && <p className="px-4 text-sm text-slate-500">Sin enlaces.</p>}
                 <div className="divide-y divide-white/5">
-                  {links.map((a) => <AttachmentRow key={a.id} a={a} canDelete={canManage || a.uploadedBy === meta?.userId} />)}
+                  {links.map((a) => <AttachmentRow key={a.id} a={a} canDelete={canManage || !!a.mine} />)}
                 </div>
               </Section>
 
@@ -405,7 +405,7 @@ export function WorkOrderView({ id, onClose, onEdit }: { id: number; onClose: ()
                 {upload.isPending && <p className="px-4 py-2 text-sm text-slate-400 flex items-center gap-2"><Loader2 className="w-4 h-4 animate-spin" /> Subiendo…</p>}
                 {files.length === 0 && !upload.isPending && <p className="px-4 text-sm text-slate-500">Sin archivos. Sube fotos del trabajo o PDFs de medidas.</p>}
                 <div className="divide-y divide-white/5">
-                  {files.map((a) => <AttachmentRow key={a.id} a={a} canDelete={canManage || a.uploadedBy === meta?.userId} />)}
+                  {files.map((a) => <AttachmentRow key={a.id} a={a} canDelete={canManage || !!a.mine} />)}
                 </div>
               </Section>
 
