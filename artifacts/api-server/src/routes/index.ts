@@ -17,6 +17,7 @@ import { executiveRouter } from "./executive";
 import { whatsappRouter, whatsappWebhookRouter } from "./whatsapp";
 import { metaLeadAdsRouter, metaLeadAdsWebhookRouter } from "./metaLeadAds";
 import { telegramRouter, telegramWebhookRouter } from "./telegram";
+import { trabajosBotWebhookRouter } from "./trabajosBotWebhook";
 import { integrationsRouter } from "./integrations";
 import { requireAuth, resolveOrg } from "../middlewares/auth";
 import { controlCenterRouter } from "./control-center";
@@ -81,6 +82,8 @@ router.use("/meta-leads", metaLeadAdsWebhookRouter);
 
 // ── Telegram webhook — public (Telegram calls this without auth) ──────────────
 router.use("/telegram", telegramWebhookRouter);
+// Bot propio de Omni Trabajos — público (Telegram lo llama sin auth, secreto en la URL)
+router.use("/trabajos-bot", trabajosBotWebhookRouter);
 
 // ── Fleet delivery-status webhook — public (la app de reparto del cliente
 // llama esto sin auth, con el secreto en la propia URL) ───────────────────────

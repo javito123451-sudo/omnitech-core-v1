@@ -60,7 +60,7 @@ export interface WorkTeam {
   members: { userId: number; name: string | null; email: string }[];
   telegram: TelegramLinkState;
 }
-export interface TelegramStatus { botConfigured: boolean; botUsername: string | null; admin: TelegramLinkState }
+export interface TelegramStatus { botConfigured: boolean; botSource: "trabajos" | "ava" | null; botUsername: string | null; admin: TelegramLinkState }
 export interface TelegramLink { code: string; expiresAt: string; botUsername: string | null; command: string; url: string | null }
 export interface OrgMemberLite { userId: number; name: string | null; email: string; role: string }
 export interface ClientLite { id: number; name: string; phone: string | null; email: string | null }
@@ -85,6 +85,9 @@ const ERROR_MESSAGES: Record<string, string> = {
   telegram_not_configured: "Primero conecta el bot de Telegram en Integraciones → Telegram.",
   telegram_not_linked: "Este chat todavía no está vinculado.",
   telegram_send_failed: "Telegram no aceptó el mensaje. Comprueba que el bot sigue en el grupo.",
+  invalid_token: "Ese token no es válido. Cópialo entero de @BotFather (números, dos puntos y letras).",
+  same_as_ava_bot: "Ese token es el del bot de AVA. Usa otro bot distinto para Trabajos.",
+  webhook_failed: "Telegram no aceptó la configuración del bot. Prueba otra vez en un minuto.",
   module_disabled: "El módulo Omni Trabajos no está activado en tu workspace.",
 };
 
@@ -234,6 +237,9 @@ export function useWorkTeamsPolling(polling: boolean) {
 export const useLinkTeamTelegram = () => useTrabajosMutation((teamId: number) => request<TelegramLink>(`/teams/${teamId}/telegram/link`, { method: "POST" }));
 export const useUnlinkTeamTelegram = () => useTrabajosMutation((teamId: number) => request<unknown>(`/teams/${teamId}/telegram`, { method: "DELETE" }));
 export const useTestTeamTelegram = () => useTrabajosMutation((teamId: number) => request<unknown>(`/teams/${teamId}/telegram/test`, { method: "POST" }));
+export const useSetTrabajosBot = () => useTrabajosMutation((token: string) =>
+  request<{ ok: true; username: string | null; unlinkedChats: number }>("/telegram/bot", { method: "PUT", body: json({ token }) }));
+export const useRemoveTrabajosBot = () => useTrabajosMutation((_: void) => request<{ ok: true; unlinkedChats: number }>("/telegram/bot", { method: "DELETE" }));
 export const useLinkAdminTelegram = () => useTrabajosMutation((_: void) => request<TelegramLink>("/telegram/admin/link", { method: "POST" }));
 export const useUnlinkAdminTelegram = () => useTrabajosMutation((_: void) => request<unknown>("/telegram/admin", { method: "DELETE" }));
 export const useTestAdminTelegram = () => useTrabajosMutation((_: void) => request<unknown>("/telegram/admin/test", { method: "POST" }));

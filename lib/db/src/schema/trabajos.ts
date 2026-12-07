@@ -38,18 +38,27 @@ export const workTeamsTable = pgTable("work_teams", {
 ]);
 
 /**
- * Chat de Telegram donde el responsable del workspace recibe los avisos de
- * Omni Trabajos que no son de un equipo (p. ej. «trabajo completado»).
+ * Ajustes de avisos de Omni Trabajos por workspace:
+ *  - Bot propio de Trabajos (opcional): si está, todos los avisos y vinculaciones
+ *    van por él y no por el bot de AVA. Token cifrado; webhook con secreto propio.
+ *  - Chat donde el responsable recibe los avisos que no son de un equipo
+ *    (p. ej. «trabajo completado»).
  */
 export const workNotifySettingsTable = pgTable("work_notify_settings", {
   orgId:                     integer("org_id").primaryKey().references(() => organizationsTable.id, { onDelete: "cascade" }),
+  botTokenEnc:               text("bot_token_enc"),
+  botUsername:               text("bot_username"),
+  botWebhookSecret:          text("bot_webhook_secret"),
   adminChatId:               text("admin_chat_id"),
   adminChatTitle:            text("admin_chat_title"),
   adminLinkedAt:             timestamp("admin_linked_at", { withTimezone: true }),
   adminLinkCode:             text("admin_link_code"),
   adminLinkCodeExpiresAt:    timestamp("admin_link_code_expires_at", { withTimezone: true }),
   updatedAt:                 timestamp("updated_at").notNull().defaultNow(),
-}, (t) => [uniqueIndex("uq_work_notify_admin_link_code").on(t.adminLinkCode)]);
+}, (t) => [
+  uniqueIndex("uq_work_notify_admin_link_code").on(t.adminLinkCode),
+  uniqueIndex("uq_work_notify_bot_webhook_secret").on(t.botWebhookSecret),
+]);
 
 export const workTeamMembersTable = pgTable("work_team_members", {
   teamId: integer("team_id").notNull().references(() => workTeamsTable.id, { onDelete: "cascade" }),

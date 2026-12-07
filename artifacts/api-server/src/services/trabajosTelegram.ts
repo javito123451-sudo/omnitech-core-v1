@@ -8,19 +8,23 @@
  *   - También vale escribir «/vincular <código>» en el grupo.
  *   - El chat de avisos del responsable igual, con código A-XXXXXX y ?start=.
  *
- * Usa el bot de Telegram del propio workspace (integración "telegram"). Los
- * mensajes de grupos nunca pasan al flujo de AVA/CRM (ver handleTrabajosTelegramMessage).
+ * Bot que se usa:
+ *   - Bot propio de Trabajos si el workspace lo ha configurado (token cifrado en
+ *     work_notify_settings, webhook /api/trabajos-bot/webhook/:secreto). Así los
+ *     avisos no se mezclan con AVA.
+ *   - Si no, el bot de Telegram del workspace (el de AVA). En ese caso los
+ *     mensajes de grupos nunca pasan al flujo de AVA/CRM.
  *
  * Los avisos nunca bloquean ni rompen la petición que los provoca: se lanzan
  * después del commit y cualquier fallo solo se registra en integration_events.
  */
-import { randomInt } from "node:crypto";
+import { randomBytes, randomInt } from "node:crypto";
 import {
   db, orgIntegrationsTable, workTeamsTable, workNotifySettingsTable, workOrdersTable,
   clientsTable, workOrderChecklistsTable, workOrderChecklistItemsTable, usersTable, organizationsTable,
 } from "@workspace/db";
 import { and, eq, gt, sql } from "drizzle-orm";
-import { decryptCredentials, logIntegrationEvent } from "../utils/integrationCreds";
+import { decryptCredentials, encryptCredentials, logIntegrationEvent } from "../utils/integrationCreds";
 
 const TG = (token: string, method: string) => `https://api.telegram.org/bot${token}/${method}`;
 const CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"; // sin 0/O/1/I
@@ -30,7 +34,8 @@ export function publicAppUrl(): string {
   return (process.env["PUBLIC_URL"] || "https://www.omnitech-core.com").replace(/\/$/, "");
 }
 
-export async function getOrgTelegramToken(orgId: number): Promise<string | null> {
+/** Token del bot de AVA del workspace (integración "telegram") o el global. */
+async function getAvaBotToken(orgId: number): Promise<string | null> {
   const [conn] = await db.select({ credentialsEnc: orgIntegrationsTable.credentialsEnc }).from(orgIntegrationsTable)
     .where(and(eq(orgIntegrationsTable.orgId, orgId), eq(orgIntegrationsTable.integrationSlug, "telegram")));
   if (conn?.credentialsEnc) {
@@ -41,14 +46,116 @@ export async function getOrgTelegramToken(orgId: number): Promise<string | null>
   return process.env["TELEGRAM_BOT_TOKEN"] ?? null;
 }
 
-export async function getBotUsername(orgId: number): Promise<string | null> {
-  const token = await getOrgTelegramToken(orgId);
-  if (!token) return null;
+async function getDedicatedBot(orgId: number): Promise<{ token: string; username: string | null } | null> {
+  const [s] = await db.select({ enc: workNotifySettingsTable.botTokenEnc, username: workNotifySettingsTable.botUsername })
+    .from(workNotifySettingsTable).where(eq(workNotifySettingsTable.orgId, orgId));
+  if (!s?.enc) return null;
+  const token = decryptCredentials(s.enc)["botToken"];
+  return token ? { token, username: s.username } : null;
+}
+
+/** Qué bot usa Omni Trabajos en este workspace: el propio si existe; si no, el de AVA. */
+export async function getTrabajosBot(orgId: number): Promise<{ token: string; source: "trabajos" | "ava" } | null> {
+  const dedicated = await getDedicatedBot(orgId);
+  if (dedicated) return { token: dedicated.token, source: "trabajos" };
+  const ava = await getAvaBotToken(orgId);
+  return ava ? { token: ava, source: "ava" } : null;
+}
+
+export async function getOrgTelegramToken(orgId: number): Promise<string | null> {
+  return (await getTrabajosBot(orgId))?.token ?? null;
+}
+
+async function getMe(token: string): Promise<{ id: number; username: string | null } | null> {
   try {
     const r = await fetch(TG(token, "getMe"));
-    const d = await r.json() as { ok: boolean; result?: { username?: string } };
-    return d.ok ? d.result?.username ?? null : null;
+    const d = await r.json() as { ok: boolean; result?: { id: number; username?: string; is_bot?: boolean } };
+    return d.ok && d.result ? { id: d.result.id, username: d.result.username ?? null } : null;
   } catch { return null; }
+}
+
+export async function getBotUsername(orgId: number): Promise<string | null> {
+  const dedicated = await getDedicatedBot(orgId);
+  if (dedicated?.username) return dedicated.username;
+  const token = dedicated?.token ?? await getAvaBotToken(orgId);
+  return token ? (await getMe(token))?.username ?? null : null;
+}
+
+// ── Bot propio de Trabajos ───────────────────────────────────────────────────
+
+export type SetBotResult =
+  | { ok: true; username: string | null; unlinkedChats: number }
+  | { ok: false; error: "invalid_token" | "same_as_ava_bot" | "webhook_failed"; detail?: string };
+
+/** Quita todos los chats vinculados (equipos y responsable): pertenecían al bot anterior. */
+async function clearLinkedChats(orgId: number): Promise<number> {
+  const teams = await db.update(workTeamsTable)
+    .set({ telegramChatId: null, telegramChatTitle: null, telegramLinkedAt: null, telegramLinkCode: null, telegramLinkCodeExpiresAt: null })
+    .where(and(eq(workTeamsTable.orgId, orgId), sql`${workTeamsTable.telegramChatId} is not null`))
+    .returning({ id: workTeamsTable.id });
+  const admin = await db.update(workNotifySettingsTable)
+    .set({ adminChatId: null, adminChatTitle: null, adminLinkedAt: null, adminLinkCode: null, adminLinkCodeExpiresAt: null })
+    .where(and(eq(workNotifySettingsTable.orgId, orgId), sql`${workNotifySettingsTable.adminChatId} is not null`))
+    .returning({ orgId: workNotifySettingsTable.orgId });
+  return teams.length + admin.length;
+}
+
+/**
+ * Configura el bot propio de Trabajos: valida el token, comprueba que no es el
+ * bot de AVA (le quitaría el webhook a AVA), registra el webhook y guarda el
+ * token cifrado. Los chats vinculados con el bot anterior se desvinculan.
+ */
+export async function setTrabajosBot(orgId: number, rawToken: string, publicBase: string): Promise<SetBotResult> {
+  const token = rawToken.trim();
+  if (!/^\d{5,}:[A-Za-z0-9_-]{30,}$/.test(token)) return { ok: false, error: "invalid_token" };
+  const me = await getMe(token);
+  if (!me) return { ok: false, error: "invalid_token" };
+
+  const avaToken = await getAvaBotToken(orgId);
+  if (avaToken) {
+    const ava = await getMe(avaToken);
+    if (ava && ava.id === me.id) return { ok: false, error: "same_as_ava_bot" };
+  }
+
+  const secret = randomBytes(24).toString("hex");
+  const url = `${publicBase.replace(/\/$/, "")}/api/trabajos-bot/webhook/${secret}`;
+  try {
+    const r = await fetch(TG(token, "setWebhook"), {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ url, allowed_updates: ["message"], drop_pending_updates: true }),
+    });
+    const d = await r.json() as { ok: boolean; description?: string };
+    if (!d.ok) return { ok: false, error: "webhook_failed", detail: d.description };
+  } catch (err) {
+    return { ok: false, error: "webhook_failed", detail: String(err) };
+  }
+
+  const previous = await getDedicatedBot(orgId);
+  const changed = previous?.token !== token;
+  const unlinked = changed ? await clearLinkedChats(orgId) : 0;
+  const values = { botTokenEnc: encryptCredentials({ botToken: token }), botUsername: me.username, botWebhookSecret: secret, updatedAt: new Date() };
+  await db.insert(workNotifySettingsTable).values({ orgId, ...values })
+    .onConflictDoUpdate({ target: workNotifySettingsTable.orgId, set: values });
+  return { ok: true, username: me.username, unlinkedChats: unlinked };
+}
+
+/** Deja de usar el bot propio (vuelve al de AVA). Desvincula los chats. */
+export async function removeTrabajosBot(orgId: number): Promise<{ unlinkedChats: number }> {
+  const dedicated = await getDedicatedBot(orgId);
+  if (dedicated) {
+    await fetch(TG(dedicated.token, "deleteWebhook"), { method: "POST" }).catch(() => undefined);
+  }
+  await db.update(workNotifySettingsTable).set({ botTokenEnc: null, botUsername: null, botWebhookSecret: null, updatedAt: new Date() })
+    .where(eq(workNotifySettingsTable.orgId, orgId));
+  return { unlinkedChats: dedicated ? await clearLinkedChats(orgId) : 0 };
+}
+
+/** Workspace dueño de un secreto de webhook del bot propio. */
+export async function orgForTrabajosBotSecret(secret: string): Promise<number | null> {
+  if (!/^[a-f0-9]{48}$/.test(secret)) return null;
+  const [s] = await db.select({ orgId: workNotifySettingsTable.orgId }).from(workNotifySettingsTable)
+    .where(eq(workNotifySettingsTable.botWebhookSecret, secret));
+  return s?.orgId ?? null;
 }
 
 export const escapeHtml = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
@@ -126,8 +233,11 @@ const CODE_RE = /\b([TA]-[A-Z0-9]{6})\b/i;
  *   - /desvincular en un grupo vinculado → lo desvincula.
  *   - Cualquier mensaje de un grupo/supergrupo → nunca va al CRM.
  */
-export async function handleTrabajosTelegramMessage(orgId: number, msg: TrabajosTgMessage): Promise<boolean> {
+export async function handleTrabajosTelegramMessage(orgId: number, msg: TrabajosTgMessage, via: "ava" | "trabajos" = "ava"): Promise<boolean> {
   const isGroup = msg.chat.type === "group" || msg.chat.type === "supergroup";
+  // Si el workspace tiene bot propio de Trabajos, el bot de AVA no vincula nada:
+  // un chat vinculado por AVA no recibiría los avisos (salen por el otro bot).
+  if (via === "ava" && await getDedicatedBot(orgId)) return isGroup;
   const text = (msg.text ?? "").trim();
   const cmd = text.match(/^\/(\w+)(?:@\w+)?(?:\s+(.*))?$/s);
   const chatId = String(msg.chat.id);
