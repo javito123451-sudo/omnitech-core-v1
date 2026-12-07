@@ -162,6 +162,13 @@
       "when": 1796595408796,
       "tag": "0022_trabajos_telegram",
       "breakpoints": true
+    },
+    {
+      "idx": 23,
+      "version": "7",
+      "when": 1796653765105,
+      "tag": "0023_trabajos_bot_propio",
+      "breakpoints": true
     }
   ]
 }

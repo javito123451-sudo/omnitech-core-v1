@@ -26,7 +26,8 @@ import { requirePermission, hasPermission } from "../middlewares/permissions";
 import { logAudit } from "../utils/auditLogger";
 import {
   notifyWork, buildWorkNotifyMessage, sendTelegramHtml, getBotUsername, getOrgTelegramToken,
-  createTeamLinkCode, createAdminLinkCode, type WorkNotifyEvent,
+  createTeamLinkCode, createAdminLinkCode, getTrabajosBot, setTrabajosBot, removeTrabajosBot, publicAppUrl,
+  type WorkNotifyEvent,
 } from "../services/trabajosTelegram";
 import { workNotifySettingsTable } from "@workspace/db";
 
@@ -256,12 +257,13 @@ trabajosRouter.delete("/teams/:id", requirePermission("trabajos.write"), async (
 
 trabajosRouter.get("/telegram/status", requirePermission("trabajos.write"), async (req, res) => {
   const orgId = req.orgId!;
-  const token = await getOrgTelegramToken(orgId);
-  const botUsername = token ? await getBotUsername(orgId) : null;
+  const bot = await getTrabajosBot(orgId);
+  const botUsername = bot ? await getBotUsername(orgId) : null;
   const [s] = await db.select().from(workNotifySettingsTable).where(eq(workNotifySettingsTable.orgId, orgId));
   const now = Date.now();
   res.json({
-    botConfigured: !!token,
+    botConfigured: !!bot,
+    botSource: bot?.source ?? null, // "trabajos" = bot propio · "ava" = el de AVA
     botUsername,
     admin: {
       linked: !!s?.adminChatId,
@@ -270,6 +272,22 @@ trabajosRouter.get("/telegram/status", requirePermission("trabajos.write"), asyn
       pendingCode: s?.adminLinkCode && s.adminLinkCodeExpiresAt && s.adminLinkCodeExpiresAt.getTime() > now ? s.adminLinkCode : null,
     },
   });
+});
+
+/** Configura (o cambia) el bot propio de Trabajos con el token de @BotFather. */
+trabajosRouter.put("/telegram/bot", requirePermission("trabajos.write"), async (req, res) => {
+  const token = typeof req.body?.token === "string" ? req.body.token : "";
+  const r = await setTrabajosBot(req.orgId!, token, publicAppUrl());
+  if (!r.ok) { res.status(400).json({ error: r.error, detail: r.detail }); return; }
+  await logAudit({ actorClerkId: req.clerkUserId!, action: "trabajos_bot_set", resource: "work_notify_settings", resourceId: String(req.orgId), orgId: req.orgId!, details: { username: r.username }, req });
+  res.json(r);
+});
+
+/** Deja de usar el bot propio: Trabajos vuelve al bot de AVA. */
+trabajosRouter.delete("/telegram/bot", requirePermission("trabajos.write"), async (req, res) => {
+  const r = await removeTrabajosBot(req.orgId!);
+  await logAudit({ actorClerkId: req.clerkUserId!, action: "trabajos_bot_removed", resource: "work_notify_settings", resourceId: String(req.orgId), orgId: req.orgId!, details: {}, req });
+  res.json({ ok: true, ...r });
 });
 
 async function linkPayload(orgId: number, code: string, expiresAt: Date, kind: "group" | "private") {

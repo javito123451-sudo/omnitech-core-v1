@@ -1,13 +1,13 @@
 // Omni Trabajos — gestión de equipos (quién ve qué fichas) y avisos por Telegram.
 import { useEffect, useState } from "react";
 import { Link } from "wouter";
-import { Plus, Pencil, Trash2, Users, Send, Link2, Unlink, BellRing, Copy, Check, Loader2, ExternalLink } from "lucide-react";
+import { Plus, Pencil, Trash2, Users, Send, Link2, Unlink, BellRing, Copy, Check, Loader2, ExternalLink, Bot, KeyRound } from "lucide-react";
 import { useToast } from "@/hooks/use-toast";
 import { Modal, Field, ErrorBanner, EmptyState, inputCls, primaryBtn, ghostBtn } from "@/components/fleet/fleetUi";
 import {
   useWorkTeamsPolling, useOrgMembers, useCreateTeam, useUpdateTeam, useDeleteTeam,
   useTelegramStatus, useLinkTeamTelegram, useUnlinkTeamTelegram, useTestTeamTelegram,
-  useLinkAdminTelegram, useUnlinkAdminTelegram, useTestAdminTelegram,
+  useLinkAdminTelegram, useUnlinkAdminTelegram, useTestAdminTelegram, useSetTrabajosBot, useRemoveTrabajosBot,
   type WorkTeam, type TelegramLink,
 } from "@/lib/trabajos/trabajosApi";
 
@@ -137,6 +137,45 @@ function LinkTelegramModal({ kind, teamName, link, linked, onClose }: {
   );
 }
 
+// ── Bot propio de Trabajos ──────────────────────────────────────────────────
+
+function BotSetupModal({ hasLinks, onClose }: { hasLinks: boolean; onClose: () => void }) {
+  const { toast } = useToast();
+  const setBot = useSetTrabajosBot();
+  const [token, setToken] = useState("");
+  const [err, setErr] = useState<string | null>(null);
+  const submit = async () => {
+    setErr(null);
+    try {
+      const r = await setBot.mutateAsync(token.trim());
+      toast({ title: `Bot @${r.username ?? "de Trabajos"} listo`, description: r.unlinkedChats ? `${r.unlinkedChats} chat(s) desvinculado(s): vuelve a vincularlos con el bot nuevo.` : undefined });
+      onClose();
+    } catch (e) { setErr((e as Error).message); }
+  };
+  return (
+    <Modal title="Bot propio para Omni Trabajos" onClose={onClose}>
+      <ErrorBanner message={err} />
+      <p className="text-sm text-slate-300">Así los avisos de trabajos salen por su propio bot y no se mezclan con AVA.</p>
+      <ol className="text-sm text-slate-300 space-y-1.5 list-decimal pl-5">
+        <li>En Telegram abre <b>@BotFather</b>.</li>
+        <li>Si ya tienes el bot (p. ej. «Avisos Montaje»): <code className="text-amber-300">/mybots</code> → elígelo → <b>API Token</b>. Si no: <code className="text-amber-300">/newbot</code> y sigue los pasos.</li>
+        <li>Copia el token y pégalo aquí.</li>
+      </ol>
+      <Field label="Token del bot" htmlFor="tg-bot-token">
+        <input id="tg-bot-token" className={`${inputCls} font-mono`} value={token} onChange={(e) => setToken(e.target.value)}
+          placeholder="123456789:AAH…" autoComplete="off" spellCheck={false} />
+      </Field>
+      {hasLinks && <p className="text-xs text-amber-300">Los grupos y chats ya vinculados se desvincularán: habrá que volver a vincularlos con el bot nuevo.</p>}
+      <div className="flex justify-end gap-2">
+        <button type="button" onClick={onClose} className={ghostBtn}>Cancelar</button>
+        <button type="button" onClick={() => void submit()} disabled={!token.trim() || setBot.isPending} className={`${primaryBtn} flex items-center gap-1.5`}>
+          {setBot.isPending ? <Loader2 className="w-4 h-4 animate-spin" /> : <KeyRound className="w-4 h-4" />} Guardar bot
+        </button>
+      </div>
+    </Modal>
+  );
+}
+
 // ── Fila de estado de Telegram (equipo o responsable) ───────────────────────
 
 function TelegramRow({ linked, chatTitle, onLink, onTest, onUnlink, linkLabel, busy }: {
@@ -171,6 +210,9 @@ export function TeamsPanel() {
   const linkTeam = useLinkTeamTelegram(), unlinkTeam = useUnlinkTeamTelegram(), testTeam = useTestTeamTelegram();
   const linkAdmin = useLinkAdminTelegram(), unlinkAdmin = useUnlinkAdminTelegram(), testAdmin = useTestAdminTelegram();
   const [editing, setEditing] = useState<WorkTeam | null | undefined>(undefined);
+  const [botModal, setBotModal] = useState(false);
+  const removeBot = useRemoveTrabajosBot();
+  const hasLinks = !!tg.data?.admin.linked || !!teams.data?.some((t) => t.telegram.linked);
 
   const linkedNow = linking?.kind === "group"
     ? !!teams.data?.find((t) => t.id === linking.teamId)?.telegram.linked
@@ -199,13 +241,37 @@ export function TeamsPanel() {
         <div className="flex items-center gap-2">
           <Send className="w-5 h-5 text-[#5fc2f0]" />
           <p className="font-semibold text-white">Avisos por Telegram</p>
-          {tg.data?.botUsername && <span className="text-xs text-slate-500">@{tg.data.botUsername}</span>}
         </div>
+        {!tg.isLoading && (
+          <div className="flex flex-wrap items-center gap-2 text-sm bg-slate-900/50 rounded-lg px-3 py-2">
+            {tg.data?.botSource === "trabajos" ? (
+              <>
+                <span className="flex items-center gap-2 text-slate-200 flex-1 min-w-[12rem]"><Bot className="w-4 h-4 text-slate-400 shrink-0" /><span className="break-all">Bot de avisos: <b>@{tg.data.botUsername}</b></span></span>
+                <span className="ml-auto flex gap-1.5">
+                  <button onClick={() => setBotModal(true)} className={`${smallBtn} bg-slate-700/70 text-slate-200 hover:bg-slate-600`}>Cambiar</button>
+                  <button
+                    onClick={() => { if (confirm("¿Dejar de usar el bot propio? Los avisos volverán a salir por el bot de AVA y habrá que volver a vincular los grupos.")) removeBot.mutateAsync().then(() => ok("Bot propio quitado"), onErr); }}
+                    className={`${smallBtn} text-slate-400 hover:text-red-400`}>Quitar</button>
+                </span>
+              </>
+            ) : (
+              <>
+                <span className="flex items-start gap-2 text-slate-400 flex-1 min-w-[12rem]">
+                  <Bot className="w-4 h-4 shrink-0 mt-0.5" />
+                  <span>{tg.data?.botSource === "ava" ? <>Usando el bot de AVA (<b className="text-slate-300">@{tg.data.botUsername}</b>): los avisos se mezclan con AVA.</> : "Sin bot de Telegram."}</span>
+                </span>
+                <button onClick={() => setBotModal(true)} className={`${smallBtn} ml-auto bg-[#229ED9]/15 text-[#5fc2f0] hover:bg-[#229ED9]/25`}>
+                  <KeyRound className="w-3.5 h-3.5" /> Usar un bot propio
+                </button>
+              </>
+            )}
+          </div>
+        )}
         {tg.isLoading ? (
           <Loader2 className="w-4 h-4 animate-spin text-slate-500" />
         ) : !tg.data?.botConfigured ? (
           <p className="text-sm text-slate-400">
-            Conecta primero el bot de Telegram de tu negocio en{" "}
+            Configura un bot propio para Trabajos (recomendado) o conecta el bot de tu negocio en{" "}
             <Link href="/integrations/telegram" className="text-blue-300 underline underline-offset-2">Integraciones → Telegram</Link>.
             Después podrás vincular un grupo a cada equipo.
           </p>
@@ -265,6 +331,7 @@ export function TeamsPanel() {
       </div>
 
       {editing !== undefined && <TeamForm team={editing} onClose={() => setEditing(undefined)} />}
+      {botModal && <BotSetupModal hasLinks={hasLinks} onClose={() => setBotModal(false)} />}
       {linking && (
         <LinkTelegramModal
           kind={linking.kind} teamName={linking.kind === "group" ? linking.teamName : undefined}

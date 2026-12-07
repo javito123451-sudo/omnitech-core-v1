@@ -8,16 +8,21 @@ vi.mock("@/lib/orgContext", () => ({ useOrg: () => ({ org: { id: 1, role: "admin
 const toast = vi.hoisted(() => vi.fn());
 vi.mock("@/hooks/use-toast", () => ({ useToast: () => ({ toast }) }));
 
-const state = vi.hoisted(() => ({ botConfigured: true, teamLinked: false, calls: [] as string[] }));
+const state = vi.hoisted(() => ({ botConfigured: true, botSource: "ava" as "ava" | "trabajos", teamLinked: false, calls: [] as string[], bodies: [] as unknown[] }));
 
 vi.mock("@/lib/authFetch", () => ({
   authFetch: async (url: string, init: RequestInit = {}) => {
     const path = url.replace(/^.*\/api\/trabajos/, "");
     const method = init.method ?? "GET";
     state.calls.push(`${method} ${path}`);
+    if (typeof init.body === "string") state.bodies.push(JSON.parse(init.body));
     const json = (d: unknown, status = 200) => new Response(JSON.stringify(d), { status, headers: { "content-type": "application/json" } });
     const none = { linked: false, chatTitle: null, linkedAt: null, pendingCode: null };
-    if (path === "/telegram/status") return json({ botConfigured: state.botConfigured, botUsername: "AvaMontajesBot", admin: none });
+    if (path === "/telegram/status") return json({
+      botConfigured: state.botConfigured, botSource: state.botConfigured ? state.botSource : null,
+      botUsername: state.botSource === "trabajos" ? "AvisosMontajeBot" : "AvaMontajesBot", admin: none,
+    });
+    if (path === "/telegram/bot" && method === "PUT") { state.botSource = "trabajos"; return json({ ok: true, username: "AvisosMontajeBot", unlinkedChats: 0 }); }
     if (path === "/teams" && method === "GET") return json([{
       id: 3, name: "EQUIPO JAVY", color: "#10b981", members: [{ userId: 2, name: "Javy", email: "j@x.es" }],
       telegram: state.teamLinked ? { linked: true, chatTitle: "Montadores Javy", linkedAt: "2026-12-06T22:00:00Z", pendingCode: null } : none,
@@ -31,7 +36,7 @@ vi.mock("@/lib/authFetch", () => ({
 import { TeamsPanel } from "@/components/trabajos/TeamsPanel";
 
 const wrap = () => render(<QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}><TeamsPanel /></QueryClientProvider>);
-beforeEach(() => { state.botConfigured = true; state.teamLinked = false; state.calls = []; toast.mockClear(); });
+beforeEach(() => { state.botConfigured = true; state.botSource = "ava"; state.teamLinked = false; state.calls = []; state.bodies = []; toast.mockClear(); });
 
 describe("Avisos por Telegram en Equipos", () => {
   it("sin bot conectado manda a Integraciones y no ofrece vincular", async () => {
@@ -60,5 +65,18 @@ describe("Avisos por Telegram en Equipos", () => {
     fireEvent.click(screen.getByText("Probar"));
     await waitFor(() => expect(state.calls).toContain("POST /teams/3/telegram/test"));
     await waitFor(() => expect(toast).toHaveBeenCalledWith({ title: "Prueba enviada al grupo de EQUIPO JAVY" }));
+  });
+
+  it("con el bot de AVA avisa de la mezcla y permite poner un bot propio pegando su token", async () => {
+    wrap();
+    expect(await screen.findByText(/los avisos se mezclan con AVA/)).toBeTruthy();
+    fireEvent.click(screen.getByText("Usar un bot propio"));
+    const token = "123456789:" + "A".repeat(35);
+    fireEvent.change(await screen.findByLabelText("Token del bot"), { target: { value: `  ${token} ` } });
+    fireEvent.click(screen.getByText("Guardar bot"));
+    await waitFor(() => expect(state.calls).toContain("PUT /telegram/bot"));
+    expect(state.bodies).toContainEqual({ token });
+    expect(await screen.findByText("Bot de avisos:")).toBeTruthy();
+    expect(screen.getByText("@AvisosMontajeBot")).toBeTruthy();
   });
 });
