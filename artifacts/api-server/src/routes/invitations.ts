@@ -5,6 +5,7 @@ import { db, orgInvitationsTable, organizationsTable, usersTable, orgMembersTabl
 import { eq, and, isNull, count } from "drizzle-orm";
 import { requireAuth, requireSuperAdmin, resolveOrg } from "../middlewares/auth";
 import { requirePermission, resolvePermissions } from "../middlewares/permissions";
+import { notifyInvitationAccepted } from "../services/invitationAcceptedNotify";
 
 export const invitationsRouter = Router();
 
@@ -111,6 +112,8 @@ invitationsRouter.post("/:token/accept", requireAuth, async (req, res) => {
     await db.update(orgInvitationsTable).set({ acceptedAt: new Date() }).where(eq(orgInvitationsTable.id, inv.id));
 
     const [org] = await db.select().from(organizationsTable).where(eq(organizationsTable.id, inv.orgId));
+    // Aviso al que invitó (campana + Telegram). No bloquea ni rompe la respuesta.
+    void notifyInvitationAccepted({ invitedBy: inv.invitedBy ?? null, role: inv.role, workspaceName: org?.name ?? "su workspace", user: { name: user.name ?? null, email: user.email ?? null } });
     res.json({ success: true, organization: { id: org.id, name: org.name, slug: org.slug, plan: org.plan, role: inv.role } });
   } catch (err) { res.status(500).json({ error: String(err) }); }
 });
